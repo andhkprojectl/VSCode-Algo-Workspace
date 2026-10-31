@@ -1,5 +1,7 @@
 import sys
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import yaml
 from dotenv import load_dotenv
@@ -12,9 +14,34 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent.parent / "V
 
 import ibMarketData
 import mariaDb
+import hole_check
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[3]
 CONFIG_PATH = WORKSPACE_ROOT / "config.yaml"
+
+
+def _load_bars_for_check(cfg, start_dt, end_dt):
+    """DB-only query for the hole checker: datetime1 values for the symbol,
+    table and coverage window (no IB connection needed)."""
+    import os
+    import mysql.connector
+    conn = mysql.connector.connect(
+        host=os.getenv("DB_HOST", "localhost"),
+        port=int(os.getenv("DB_PORT", "3306")),
+        user=os.getenv("DB_USER", "ibUser1"),
+        password=os.getenv("DB_PASSWORD", ""),
+        database=os.getenv("DB_NAME", "IBTradingDb"),
+    )
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            f"SELECT datetime1 FROM {cfg['tableName']} "
+            "WHERE ticker = %s AND datetime1 >= %s AND datetime1 <= %s "
+            "ORDER BY datetime1 ASC",
+            (cfg["symbolName"], str(start_dt), str(end_dt)))
+        return [r[0] for r in cur.fetchall()]
+    finally:
+        conn.close()
 
 
 def loadIngestConfig(configPath=CONFIG_PATH):
@@ -29,6 +56,8 @@ def loadIngestConfig(configPath=CONFIG_PATH):
 
 # ==========================================
 # Ingest: fetch market data from IB and save to MariaDB.
+# Also: python ingest.py --check  (FR-6 data-completeness SOP hole check,
+# DB-only, exit 1 when holes remain so it can gate live startup).
 # Logic and function same as DB_NQ_20250101_20260702_1Min.py, but all
 # parameters come from config.yaml (workspace root) section `Ingest` (T6.1).
 # ==========================================
@@ -46,6 +75,21 @@ if __name__ == "__main__":
     for k, v in cfg.items():
         print(f"  {k}: {v}")
 
+    if "--check" in sys.argv:
+        # FR-6 data-completeness SOP: DB-only hole check, exit 1 when holes
+        # remain so it can gate live startup. Fill via normal ingest upsert.
+        start_dt = datetime.strptime(f"{cfg['startDate']}{cfg['startTime']}",
+                                     "%Y%m%d%H%M")
+        end_dt = datetime.strptime(f"{cfg['endDate']}{cfg['endTime']}",
+                                   "%Y%m%d%H%M")
+        now_et = datetime.now(ZoneInfo("America/New_York")).replace(tzinfo=None)
+        check_end = min(end_dt, now_et)
+        bars = _load_bars_for_check(cfg, start_dt, check_end)
+        result = hole_check.find_holes(bars, start_dt, check_end)
+        print(hole_check.format_report(result, cfg["symbolName"],
+                                       cfg["tableName"]))
+        sys.exit(1 if hole_check.has_holes(result) else 0)
+
     # Fetch data from IB; conn1=None -> the function creates the connection
     df = ibMarketData.getAllTypesTicketDataWithTimeFromIB(
         conn1=None,
@@ -59,6 +103,7 @@ if __name__ == "__main__":
         isConFuture=cfg["isConFuture"],     # True for continuous future
         futureExpireDate=cfg["futureExpireDate"],  # e.g. "202609" for specific contract
         futureExchange=cfg["futureExchange"],      # NQ/ES/RTY = CME; YM = CBOT
+        port=cfg["port"],
     )
 
     print(df.head())

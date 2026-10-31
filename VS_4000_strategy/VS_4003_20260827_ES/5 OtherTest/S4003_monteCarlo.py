@@ -154,6 +154,9 @@ def run_monte_carlo(trade_pnl, num_runs, init_balance, years, seed=None) -> dict
         'max_dd_usd': dd_usd.max(axis=1),
         'max_dd_pct': dd_pct.max(axis=1) * 100.0,
         'prob_ruin_pct': float(np.mean(final <= 0) * 100.0),
+        # PRD FR-5: probability of success = share of paths ending above the
+        # initial balance (success and ruin need not sum to 100%)
+        'prob_success_pct': float(np.mean(final > init_balance) * 100.0),
     }
 
 
@@ -283,6 +286,7 @@ Win rate: {stats['Number of wins %']:.1f}% |
 Max system drawdown: {stats['Maximum system drawdown']:.2f}% |
 Annual return: {stats['Annual Return %']:.2f}%<br/>
 Monte Carlo: probability of ruin (final equity &le; 0) = {mc['prob_ruin_pct']:.2f}% |
+probability of success (final equity &gt; initial balance) = {mc['prob_success_pct']:.2f}% |
 Median final equity: ${np.percentile(mc['final_equity'], 50):,.2f} |
 95th-pct max drawdown: ${np.percentile(mc['max_dd_usd'], 95):,.2f}
 ({np.percentile(mc['max_dd_pct'], 95):.2f}%)</p>
@@ -353,6 +357,8 @@ def main(config_path=None) -> dict:
     print('==========================================================')
     print(pctl.to_string(float_format=lambda v: f'{v:,.2f}'))
     print(f"\nProbability of ruin: {mc['prob_ruin_pct']:.2f}%")
+    print(f"Probability of success (final equity > initial balance): "
+          f"{mc['prob_success_pct']:.2f}%")
     print('==========================================================\n')
 
     html_path = write_html_report(mc, pctl, results, mc_cfg, real_pnl,

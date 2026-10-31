@@ -1,0 +1,13 @@
+SUPERSEDED - L4003_1_randomForest_glm.txt
+=========================================
+The Random-Forest entry-gate requirement for live trading is SUPERSEDED.
+
+Per PRD.md FR-3 and FR-6: the RF gate and stn1/sln1 daily stops are
+backtest-only research enhancements. The production live engine is the
+pure-AFL strategyS4003 with fixed w1/n1, e1 = 4.0 and the walk-forward
+daily gate (gateTake). No RF model is loaded by S4003_live.py, and the
+Live Trade config no longer carries a modelFile key.
+
+This file is kept only as a tombstone so old references resolve. Do not
+implement against it; if an RF live gate is ever wanted, write a new
+requirement document first.

@@ -9,10 +9,12 @@
 # Parameters follow ibMarketData.getAllTypesTicketDataWithTimeFromIB(...)
 # plus the output table (PRD.md FR-1).
 Ingest:
+  # port: 4002                  # IB Gateway paper; 7497 = TWS paper, 4001/7496 = live
+  port: 7497                  # IB Gateway paper; 7497 = TWS paper, 4001/7496 = live
   symbolName: ES              # S&P e-mini future continuous contract
-  startDate: "20261001"       # YYYYMMDD
+  startDate: "20261012"       # YYYYMMDD
   startTime: "0000"           # HHMM
-  endDate: "20261006"         # YYYYMMDD
+  endDate: "20261130"         # YYYYMMDD
   endTime: "2359"             # HHMM
   period1: 1                  # bar size in minutes (1 -> 1-min bars)
   tickerType: FU              # ST = stock, FU = future
@@ -21,3 +23,4 @@ Ingest:
   futureExchange: CME         # NQ/ES/RTY = CME; YM = CBOT
   tableName: ticker1Min       # MariaDB IBTradingDb output table
   isOverride: true            # true = update existing (ticker, datetime1) rows; false = skip
+  liveTrade : strategy S4003  

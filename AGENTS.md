@@ -54,7 +54,7 @@ VSCode Algo Workspace/
 │   │       └── test_S6002_1_GenStatisticsRelationCsvFile.py
 │   ├── VS_6003_GetMarketDataToDb
 │   │   ├── 1min
-│   │   │   ├── ingest.py                           # ingest mode: params from root config.yaml section Ingest (TASKS.md T6.1)
+│   │   │   ├── ingest.py                           # ingest mode: params from root config.yaml section Ingest (TASKS.md T6.1); --check = FR-6 data-completeness hole check
 │   │   │   └── DB_NQ_20250101_20260702_1Min.py     # 1-min NQ data from IB -> MariaDB ticker1Min
 │   │   └── 5min
 │   │       ├── DB_NQ_20250101_20260702_5Min.py     # 5-min NQ data from IB -> MariaDB ticker5Min
@@ -114,7 +114,7 @@ VSCode Algo Workspace/
 │   │   │   ├── S4003_7_randomforest_glm.py     # WF with OOS-day gate + calibration window (IS 14d)
 │   │   │   ├── S4003_8_randomforest_glm.py     # rolling WF: IIS 60d -> OOS 7d, step 1 day, 1-year span
 │   │   │   ├── kimi variants: S4003_{4_linearRegression,4_randomforest,5_linearRegression,5_randomforest,6_randomforest}_kimi.py, S4003_{7,8}_randomforest_kimi.py
-│   │   │   ├── S4003_9_randomforest_kimi.py      # speed-optimized port of 4 Walk Forward Test/S4003_walkforward.py (identical outputs)
+│   │   │   ├── S4003_9_randomforest_kimi.py      # speed-optimized port of the pre-determinism S4003_walkforward.py (outputs NOT identical after the FR-4 determinism rules)
 │   │   │   ├── amibroker
 │   │   │   │   ├── backtest_4003_1 trim_4_python.afl   # AmiBroker AFL source of the port
 │   │   │   │   ├── backtest_4003_1 trim_4_python.apx   # AmiBroker analysis project
@@ -131,9 +131,9 @@ VSCode Algo Workspace/
 │   │   │   ├── S4003_lookAhead.py            # look-ahead bias test, verdict CLEAN (TASKS.md T3.1)
 │   │   │   └── S4003_monteCarlo.py           # Monte Carlo over trade P&L, percentile html (TASKS.md T3.2)
 │   │   ├── 6 liveTrade
-│   │   │   ├── S4003_live.py                 # live loop: 6-month MariaDB init + IB gap backfill; keepUpToDate bars -> fixed-parameter _simulate_fast -> market doTrade0 on the same IB connection; 8-min bar flush, trade_debug.log via isDebug, and actual fills -> tradeExecution (TASKS.md T4.1)
-│   │   │   ├── test_S4003_live.py            # offline tests: market order mapping, OBSERVE gate, debug logs, DB replay, gap backfill, DB flush, execution-event persistence
-│   │   │   └── L4003_1_randomForest_glm.txt  # live-trade requirement for the RF model
+│   │   │   ├── S4003_live.py                 # live loop: 6-month MariaDB init + IB gap backfill; keepUpToDate bars -> fixed-parameter _simulate_fast -> market doTrade0 on the same IB connection; 8-min bar flush, trade_debug.log via isDebug, actual fills -> tradeExecution; 15-min config reload (w1/n1/gateTake/isDebug) + week-open gate + Friday flatten (TASKS.md T4.1)
+│   │   │   ├── test_S4003_live.py            # offline tests: market order mapping, OBSERVE gate, debug logs, DB replay, gap backfill, DB flush, execution-event persistence, config reload, session gates (week-open, Friday flatten)
+│   │   │   └── L4003_1_randomForest_glm.txt  # SUPERSEDED tombstone: RF gate is backtest-only research (PRD FR-3/FR-6); live loads no RF model
 │   │   └── config.yaml                       # local strategy configuration (TASKS.md T0.1)
 │   └── VS_4004_20260204_NVDA           # NVDA intraday strategy family
 │       ├── 1 Prelimary Test
@@ -193,8 +193,9 @@ VSCode Algo Workspace/
 - Each strategy folder has its own live trade folder, run its own strategy class for live trade
 - Backtet, walkforward, other test, live trade are indvidual functions and able to run strategy class
 - Signal enum: `BUY`, `SELL`, `SHORT`, `COVER`, `HOLD` (long/short both supported).
-- All timestamps stored in UTC; convert to America/Chicago only for display.
 - Never commit IB credentials. Use `.env` + `config.yaml`.
+- ignore holiday, weekend of CME, no trade and no data got for these days
+
 
 ## Safety / Constraints
 - folder VS_0005_monitor, VS_9999_test_program reserved, ignore 

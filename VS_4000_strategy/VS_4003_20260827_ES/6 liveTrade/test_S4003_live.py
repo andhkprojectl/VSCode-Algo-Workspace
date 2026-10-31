@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import pandas as pd
 import pytest
+import yaml
 
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
@@ -48,7 +49,8 @@ class TradeStub:
             ib_controller_tick_size=ib_controller_tick_size,
             is_mkt_order=is_mkt_order,
             port=port, host=host, client_id=client_id,
-            symbol_type=symbol_type))
+            symbol_type=symbol_type,
+            order_timeout_sec=kw.get("orderTimeoutSec")))
         return 1
 
 
@@ -174,6 +176,7 @@ def test_mapping_live_mode_calls_doTrade0(tmp_path):
         assert c["num_contracts"] == 1
         assert c["ib_controller_tick_size"] == 2500
         assert c["is_mkt_order"] is True
+        assert c["order_timeout_sec"] == 300
     assert strategyS4003.entry_price_mode == "market"
     assert strategyS4003.num_contracts == 1
     assert strategyS4003.initial_capital == 80000.0
@@ -183,10 +186,65 @@ def test_mapping_live_mode_calls_doTrade0(tmp_path):
     assert "mode=LIVE" in log and "doTrade0=[1]" in log
 
 
+def two_day_df(n1=200, n2=200):
+    """Two trading days of flat 1-min bars (Fri + Mon), for gateTake tests."""
+    idx = pd.date_range("2025-08-01 09:00", periods=n1, freq="min").append(
+        pd.date_range("2025-08-04 09:00", periods=n2, freq="min"))
+    return pd.DataFrame({"open": 100.0, "high": 100.5, "low": 99.5,
+                         "close": 100.0, "volume": 10.0}, index=idx)
+
+
+def test_gate_take_false_suppresses_entries_but_not_exits(tmp_path):
+    """gateTake=false (daily WF gate): today's entries are suppressed;
+    positions entered on earlier days keep their exits."""
+    stub = TradeStub()
+    cfg = make_config(tmp_path, live_trade=False)
+    cfg["gateTake"] = True
+    trader = S4003LiveTrade(cfg, do_trade_fn=stub,
+                            prepare_fn=scripted_prepare({190: "buy", 260: "short"}))
+    df = two_day_df()      # day 1 = rows 0..199 (Fri), day 2 = 200..399 (Mon)
+
+    act = feed(trader, df, 190)          # Fri 12:10: BUY taken (gateTake=true)
+    assert act["event"] == "BUY" and act["pos_after"] == 1
+
+    trader.gate_take = False             # daily gate says skip Monday
+    act = feed(trader, df, 204)          # Mon 09:04: long still open
+    assert act is None
+    act = feed(trader, df, 205)          # Mon 09:05: n1=15 nbar exit still runs
+    assert act["event"] == "SELL (nbar)" and act["pos_after"] == 0
+    assert (act["buy"], act["sell"], act["short"], act["cover"]) == (0, 1, 0, 0)
+
+    act = feed(trader, df, 260)          # Mon 10:00: SHORT signal suppressed
+    assert act is None
+    assert trader.position == 0          # engine stayed flat, no ghost trade
+    assert stub.calls == []              # OBSERVE: doTrade0 never called
+    log = (tmp_path / SIGNAL_LOG_NAME).read_text()
+    assert "gateTake=false" in log       # suppression is signal-logged
+
+
 def test_debug_log_redirect(tmp_path):
     S4003LiveTrade(make_config(tmp_path, live_trade=False), do_trade_fn=TradeStub())
     import ibAutotrade
     assert ibAutotrade.LOG_FILE == str(tmp_path / DOTRADE0_LOG_NAME)
+
+
+def test_startup_contract_identity_goes_to_console_and_debug_log(tmp_path, capsys):
+    cfg = make_config(tmp_path, live_trade=False)
+    cfg["isDebug"] = True
+    trader = S4003LiveTrade(cfg, do_trade_fn=TradeStub())
+    trader.contract = SimpleNamespace(
+        localSymbol="ESZ6", lastTradeDateOrContractMonth="20261218",
+        exchange="CME", currency="USD")
+    trader.ib = SimpleNamespace(reqContractDetails=lambda contract: [
+        SimpleNamespace(longName="E-mini S&P 500")])
+
+    trader.log_contract_identity()
+
+    expected = ("IB contract fullName=[E-mini S&P 500];localSymbol=[ESZ6];"
+                "expiry=[20261218];exchange=[CME];currency=[USD]")
+    assert expected in capsys.readouterr().out
+    assert expected in (tmp_path / SIGNAL_LOG_NAME).read_text()
+    assert expected in (tmp_path / DEBUG_LOG_NAME).read_text()
 
 
 def test_trade_debug_log_writes_warmup_and_order_details(tmp_path):
@@ -220,6 +278,26 @@ def test_trade_debug_log_disabled(tmp_path):
                             prepare_fn=scripted_prepare({150: "buy"}))
     feed(trader, flat_df(), 150)
     assert not (tmp_path / DEBUG_LOG_NAME).exists()
+
+
+def test_trade_debug_log_writes_has_new_bar_event(tmp_path):
+    cfg = make_config(tmp_path, live_trade=False)
+    cfg["isDebug"] = True
+    trader = S4003LiveTrade(cfg, do_trade_fn=TradeStub())
+    trader.maybe_reload_config = lambda: None
+    trader.evaluate_latest_bar = lambda: None
+    trader.maybe_flush_db = lambda: None
+    bar = SimpleNamespace(
+        date=pd.Timestamp("2025-08-01 09:00"), open=100.0, high=100.5,
+        low=99.5, close=100.0, volume=10.0)
+
+    trader.on_bar_update([bar], False)
+    assert not (tmp_path / DEBUG_LOG_NAME).exists()
+
+    trader.on_bar_update([bar], True)
+    lines = (tmp_path / DEBUG_LOG_NAME).read_text().splitlines()
+    assert len(lines) == 1
+    assert "hasNewBar=True;bar=[2025-08-01 09:00:00]" in lines[0]
 
 
 # ---------------------------------------------------------------------------
@@ -442,3 +520,224 @@ def test_execution_details_saved_and_deferred_until_order_registration(tmp_path)
     assert trader._register_new_orders(before=set()) == [43]
     assert len(saved) == 2 and saved[1][0]["execId"] == "EXEC-43"
     assert 43 not in trader.pending_executions
+
+
+# ---------------------------------------------------------------------------
+# E. FR-6 config reload (15-minute loop)
+# ---------------------------------------------------------------------------
+def write_reload_cfg(path, w1=2.0, n1=20, gate=True, debug=False, extra_live=None):
+    live = {"w1": w1, "n1": n1, "gateTake": gate, "isDebug": debug}
+    if extra_live:
+        live.update(extra_live)
+    cfg = {"WalkForward Test": {
+        "param1": {"name": "w1", "grid": [1.5, 2.0, 2.5]},
+        "param2": {"name": "n1", "grid": [10, 15, 20, 25]}},
+        "Live Trade": live}
+    path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+
+
+def reload_trader(tmp_path):
+    trader = S4003LiveTrade(make_config(tmp_path, live_trade=False),
+                            do_trade_fn=TradeStub())
+    trader.w1, trader.n1 = 1.5, 15
+    strategyS4003.profit_mult = 1.5
+    strategyS4003.stop_period1 = 15
+    return trader
+
+
+def test_reload_applies_whitelisted_keys(tmp_path):
+    trader = reload_trader(tmp_path)
+    cfg_path = tmp_path / "cfg.yaml"
+    write_reload_cfg(cfg_path, w1=2.5, n1=25, gate=False, debug=True)
+    trader.maybe_reload_config(now=pd.Timestamp("2025-08-01 10:15"),
+                               config_path=cfg_path)
+    assert (trader.w1, trader.n1) == (2.5, 25)
+    assert trader.gate_take is False
+    assert trader.is_debug is True
+    assert strategyS4003.profit_mult == 2.5
+    assert strategyS4003.stop_period1 == 25
+    trader._apply_w1n1(1.5, 15)
+
+
+def test_reload_invalid_w1_keeps_all_last_good(tmp_path):
+    trader = reload_trader(tmp_path)
+    cfg_path = tmp_path / "cfg.yaml"
+    write_reload_cfg(cfg_path, w1=9.9, n1=25, gate=False)
+    trader.maybe_reload_config(now=pd.Timestamp("2025-08-01 10:15"),
+                               config_path=cfg_path)
+    assert (trader.w1, trader.n1) == (1.5, 15)
+    assert trader.gate_take is True
+    log = (tmp_path / SIGNAL_LOG_NAME).read_text()
+    assert "kept last good values" in log
+
+
+def test_reload_non_whitelisted_change_warns_and_keeps_startup(tmp_path):
+    trader = reload_trader(tmp_path)
+    cfg_path = tmp_path / "cfg.yaml"
+    write_reload_cfg(cfg_path, extra_live={"positionSize": 5})
+    trader.maybe_reload_config(now=pd.Timestamp("2025-08-01 10:15"),
+                               config_path=cfg_path)
+    assert trader.position_size == 1
+    log = (tmp_path / SIGNAL_LOG_NAME).read_text()
+    assert "restart required to apply" in log and "positionSize" in log
+
+
+def test_reload_malformed_yaml_keeps_last_good(tmp_path):
+    trader = reload_trader(tmp_path)
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text("Live Trade: [unclosed\n", encoding="utf-8")
+    trader.maybe_reload_config(now=pd.Timestamp("2025-08-01 10:15"),
+                               config_path=cfg_path)
+    assert (trader.w1, trader.n1) == (1.5, 15)
+    log = (tmp_path / SIGNAL_LOG_NAME).read_text()
+    assert "kept last good values" in log
+
+
+def test_reload_defers_w1n1_until_flat(tmp_path):
+    trader = reload_trader(tmp_path)
+    trader.position = 1
+    trader.open_trade = {"type": "Long"}
+    cfg_path = tmp_path / "cfg.yaml"
+    write_reload_cfg(cfg_path, w1=2.5, n1=25, gate=False)
+    trader.maybe_reload_config(now=pd.Timestamp("2025-08-01 10:15"),
+                               config_path=cfg_path)
+    assert (trader.w1, trader.n1) == (1.5, 15)   # deferred while position open
+    assert trader.gate_take is False             # gateTake applies immediately
+    assert trader._pending_w1n1 == (2.5, 25)
+    trader._adopt(None)                          # flat -> pending applies
+    assert (trader.w1, trader.n1) == (2.5, 25)
+    assert trader._pending_w1n1 is None
+    trader._apply_w1n1(1.5, 15)
+
+
+def test_reload_only_once_per_15min_slot(tmp_path):
+    trader = reload_trader(tmp_path)
+    cfg_path = tmp_path / "cfg.yaml"
+    write_reload_cfg(cfg_path, w1=2.0, n1=20)
+    t = pd.Timestamp("2025-08-01 10:15")
+    trader.maybe_reload_config(now=t, config_path=cfg_path)
+    assert (trader.w1, trader.n1) == (2.0, 20)
+    write_reload_cfg(cfg_path, w1=2.5, n1=25)
+    trader.maybe_reload_config(now=t + pd.Timedelta(minutes=1),
+                               config_path=cfg_path)
+    assert (trader.w1, trader.n1) == (2.0, 20)   # same slot: not re-read
+    trader.maybe_reload_config(now=t + pd.Timedelta(minutes=15),
+                               config_path=cfg_path)
+    assert (trader.w1, trader.n1) == (2.5, 25)
+    trader._apply_w1n1(1.5, 15)
+
+
+# ---------------------------------------------------------------------------
+# F. FR-6 week-open gate + Friday flatten
+# ---------------------------------------------------------------------------
+def friday_monday_df():
+    fri = pd.date_range("2025-08-01 09:00", "2025-08-01 17:00", freq="min")
+    mon = pd.date_range("2025-08-04 08:00", "2025-08-04 10:00", freq="min")
+    idx = fri.append(mon)
+    return pd.DataFrame({"open": 100.0, "high": 100.5, "low": 99.5,
+                         "close": 100.0, "volume": 10.0}, index=idx)
+
+
+def test_friday_flatten_forces_exit_and_blocks_entries(tmp_path):
+    stub = TradeStub()
+    cfg = make_config(tmp_path, live_trade=False)
+    cfg["n1"] = 10000                    # keep the position open until flatten
+    trader = S4003LiveTrade(cfg, do_trade_fn=stub,
+                            prepare_fn=scripted_prepare({150: "buy", 476: "buy"}))
+    df = friday_monday_df()
+
+    act = feed(trader, df, 150)          # Fri 11:30: BUY taken
+    assert act["event"] == "BUY" and act["pos_after"] == 1
+
+    act = feed(trader, df, 474)          # Fri 16:54: still open, no flatten yet
+    assert act is None
+
+    act = feed(trader, df, 475)          # Fri 16:55 = cmeCloseTime-5min
+    assert act["event"] == "SELL (friday_flatten)" and act["pos_after"] == 0
+    assert (act["buy"], act["sell"], act["short"], act["cover"]) == (0, 1, 0, 0)
+    assert act["limit_price"] == pytest.approx(float(df["close"].iloc[474]))
+
+    act = feed(trader, df, 476)          # Fri 16:56: new BUY suppressed
+    assert act is None
+    assert stub.calls == []              # OBSERVE: doTrade0 never called
+    log = (tmp_path / SIGNAL_LOG_NAME).read_text()
+    assert "Friday flatten" in log and "session gate (flatten)" in log
+
+
+def test_week_open_gate_blocks_entries_before_monday_open(tmp_path):
+    stub = TradeStub()
+    cfg = make_config(tmp_path, live_trade=False)
+    cfg["n1"] = 10000
+    trader = S4003LiveTrade(cfg, do_trade_fn=stub,
+                            prepare_fn=scripted_prepare({511: "buy", 586: "buy"}))
+    df = friday_monday_df()
+
+    act = feed(trader, df, 511)          # Mon 08:30 < cmeOpenTime 09:30
+    assert act is None
+    log = (tmp_path / SIGNAL_LOG_NAME).read_text()
+    assert "session gate (closed)" in log
+
+    act = feed(trader, df, 586)          # Mon 09:45 >= cmeOpenTime: allowed
+    assert act["event"] == "BUY" and act["pos_after"] == 1
+    assert stub.calls == []
+
+
+class FakeOrdersIB:
+    """IB stub carrying pending orders for Friday-flatten cancellation tests."""
+
+    def __init__(self, trades):
+        self._trades = trades
+        self.cancelled = []
+
+    def openTrades(self):
+        return list(self._trades)
+
+    def cancelOrder(self, order):
+        self.cancelled.append(order.orderId)
+
+
+def _order(order_id, symbol="ES", status="Submitted"):
+    return SimpleNamespace(
+        contract=SimpleNamespace(symbol=symbol),
+        order=SimpleNamespace(orderId=order_id),
+        orderStatus=SimpleNamespace(status=status))
+
+
+def test_friday_flatten_cancels_pending_parents_when_flat(tmp_path):
+    stub = TradeStub()
+    trader = S4003LiveTrade(make_config(tmp_path, live_trade=False),
+                            do_trade_fn=stub,
+                            prepare_fn=scripted_prepare({}))
+    trader.contract = SimpleNamespace(symbol="ES", localSymbol="ES")
+    ib = FakeOrdersIB([_order(101), _order(102), _order(103, status="Filled"),
+                       _order(104, status="PendingSubmit")])
+    trader.ib = ib
+    df = friday_monday_df()
+
+    act = feed(trader, df, 475)          # Fri 16:55, flat position
+    assert act is None                   # nothing to close -> no exit order
+    assert ib.cancelled == [101, 102, 104]  # PendingSubmit is cancelled too; filled 103 stays
+    assert stub.calls == []
+    log = (tmp_path / SIGNAL_LOG_NAME).read_text()
+    assert "3 unfilled order(s) cancelled" in log
+
+    feed(trader, df, 476)                # once per Friday: no re-cancel
+    assert ib.cancelled == [101, 102, 104]
+
+
+def test_friday_flatten_cancels_pending_parents_with_open_position(tmp_path):
+    stub = TradeStub()
+    cfg = make_config(tmp_path, live_trade=False)
+    cfg["n1"] = 10000
+    trader = S4003LiveTrade(cfg, do_trade_fn=stub,
+                            prepare_fn=scripted_prepare({150: "buy"}))
+    trader.contract = SimpleNamespace(symbol="ES", localSymbol="ES")
+    ib = FakeOrdersIB([_order(201)])
+    trader.ib = ib
+    df = friday_monday_df()
+
+    assert feed(trader, df, 150)["event"] == "BUY"
+    act = feed(trader, df, 475)
+    assert act["event"] == "SELL (friday_flatten)" and act["pos_after"] == 0
+    assert ib.cancelled == [201]
+    assert stub.calls == []

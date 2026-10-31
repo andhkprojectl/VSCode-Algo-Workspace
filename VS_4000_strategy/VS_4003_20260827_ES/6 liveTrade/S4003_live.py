@@ -30,9 +30,29 @@ records are written and position state is tracked, but doTrade0 is NEVER
 called. Enable orders only after backtest/walkforward/other tests pass; live
 ports 4001/7496 must not be used before paper validation.
 
-RF model hook: modelFile is reserved for the backtest RandomForest gate. The
-gate is intentionally NOT wired because L4003_1_randomForest_glm.txt has no
-gating specification; _passes_rf_gate currently returns True.
+No RF model is loaded: the Random-Forest gate is backtest-only research
+(PRD.md FR-3/FR-6). Live signal evaluation is pure AFL with fixed w1/n1/e1.
+
+Daily gate: config `Live Trade`.gateTake is written by the FR-6 daily SOP
+from the walk-forward blank-OOS row's `taken` flag. gateTake=false suppresses
+new BUY/SHORT entries for the day - every entry signal of the current ET date
+is masked before the engine runs, so the engine opens no trade today and no
+entry order is dispatched; positions entered on earlier days keep their
+n1/force exits, and broker brackets and the Friday flatten are unaffected.
+
+Config reload (FR-6): every 15 wall-clock minutes (minute 0/15/30/45 ET) the
+Live Trade section is re-read. w1/n1/gateTake/isDebug are validated and
+applied as one unit; w1/n1 are deferred while a position is open and applied
+when flat, gateTake and isDebug apply immediately. Other key changes only log
+a restart warning; malformed YAML or invalid values keep the last good values.
+
+Session gates (FR-6): no new entries before Monday cmeOpenTime, after Friday
+cmeCloseTime, or on weekends (those bars are still used for indicator warm-up
+and existing positions keep their exits). Friday at cmeCloseTime-5min every
+unfilled entry parent (and its bracket children) is cancelled, even when no
+position is open, and any open position is flattened once with a limit order
+at the last completed bar's close (Day TIF). No new entries from then to the
+weekend.
 
 Outputs (config `Live Trade`.outputFolder):
   S4003_live_signals.log     - buy/short/sell/cover and execution events
@@ -46,7 +66,7 @@ Import-safe: no IB/DB connection and no config access at import time.
 import json
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -160,7 +180,6 @@ class S4003LiveTrade:
         self.position_size = int(cfg.get("positionSize", 1))
         self.live_trade = bool(cfg.get("liveTrade", False))
         self.is_debug = bool(cfg.get("isDebug", False))
-        self.model_file = cfg.get("modelFile", "")
         # doTrade0 order parameters
         self.symbol_type = int(cfg.get("symbolType", 1))
         if cfg.get("tickSize") is not None:
@@ -168,6 +187,13 @@ class S4003LiveTrade:
         else:
             self.ib_controller_tick_size = int(cfg.get("ibControllerTickSize", 2500))
         self.is_intra_day = bool(cfg.get("isIntraDay", True))
+        self.order_timeout_sec = int(cfg.get("orderTimeoutSec", 300))
+        # FR-6 week-open gate + Friday flatten (times are ET, "HH:MM")
+        self.cme_open_time = str(cfg.get("cmeOpenTime", "09:30"))
+        self.cme_close_time = str(cfg.get("cmeCloseTime", "17:00"))
+        self._cme_open_t = self._parse_hhmm(self.cme_open_time)
+        self._cme_close_t = self._parse_hhmm(self.cme_close_time)
+        self._last_flatten_date = None
         self.is_mkt_order = bool(cfg.get("isMktOrder", False))
         self.max_tick_buy_short_slip = int(cfg.get("maxNumTickSize4BuyShortSlippage", 4))
         self.max_tick_stp_lmt_slip = int(cfg.get("maxNumTickSize4StpLmtOrderSlippage", 4))
@@ -186,6 +212,9 @@ class S4003LiveTrade:
         self.w1 = float(cfg.get("w1", strategyS4003.profit_mult))
         self.n1 = int(cfg.get("n1", strategyS4003.stop_period1))
         self.e1 = float(cfg.get("e1", strategyS4003.entry_limit_atr_frac))
+        # FR-6 daily gate (written by the daily SOP from the walk-forward
+        # blank-OOS row's `taken` flag): False = no new entries today
+        self.gate_take = bool(cfg.get("gateTake", True))
         self.lookback_bars = int(cfg.get("lookbackBars", 3000))
         strategyS4003.profit_mult = self.w1
         strategyS4003.stop_period1 = self.n1
@@ -225,6 +254,11 @@ class S4003LiveTrade:
         self.ib = None
         self.contract = None
         self.live_bars = None
+        # FR-6 config reload state (15 wall-clock minutes)
+        self._startup_cfg = dict(cfg)
+        self._reload_warned_keys = set()
+        self._last_reload_slot = None
+        self._pending_w1n1 = None
 
     # ------------------------------------------------------------------
     # logging
@@ -271,18 +305,6 @@ class S4003LiveTrade:
             f"order={json.dumps(order, sort_keys=True, default=str)};"
             f"position=[{self.position}]")
 
-    # ------------------------------------------------------------------
-    # RF model gate hook (NOT wired - see module docstring)
-    # ------------------------------------------------------------------
-    def _passes_rf_gate(self, sig) -> bool:
-        """RandomForest entry gate. modelFile is loaded nowhere yet because
-        L4003_1_randomForest_glm.txt is empty (no gating rule specified).
-        Returns True so base strategy signals pass through. To wire: load the
-        pkl once in __init__, build the feature vector from the last row of
-        sig here and return model.predict(...) == take-trade. When it returns
-        False, the just-opened bar's entry signals are masked before the
-        engine runs, so engine state and orders stay consistent."""
-        return True
 
     # ------------------------------------------------------------------
     # initial history from MariaDB (FR-6 init step 1: last `initMonths` months)
@@ -454,6 +476,22 @@ class S4003LiveTrade:
         ib.qualifyContracts(contract)
         return contract
 
+    def log_contract_identity(self):
+        try:
+            details = self.ib.reqContractDetails(self.contract)
+            full_name = details[0].longName if details else "N/A"
+        except Exception as e:
+            full_name = f"N/A ({e})"
+        contract = self.contract
+        message = (
+            f"IB contract fullName=[{full_name}];"
+            f"localSymbol=[{getattr(contract, 'localSymbol', '')}];"
+            f"expiry=[{getattr(contract, 'lastTradeDateOrContractMonth', '')}];"
+            f"exchange=[{getattr(contract, 'exchange', '')}];"
+            f"currency=[{getattr(contract, 'currency', '')}]")
+        self.write_signal_log(message)
+        self.write_debug_log(message)
+
     # ------------------------------------------------------------------
     # IB streaming: reqHistoricalData(keepUpToDate=True) + bar-change callback
     # ------------------------------------------------------------------
@@ -464,6 +502,7 @@ class S4003LiveTrade:
         self.ib = IB()
         self.ib.connect(self.trade_host, self.trade_port, clientId=self.client_id)
         self.contract = self.build_contract(self.ib)
+        self.log_contract_identity()
         if self.live_trade:
             self.ensure_execution_table_fn(tableName=self.execution_table_name)
             self.ib.execDetailsEvent += self.on_exec_details
@@ -496,6 +535,7 @@ class S4003LiveTrade:
             f"clientId={self.client_id} contract=[{self.contract.localSymbol}] "
             f"w1={self.w1} n1={self.n1} e1={self.e1} "
             f"tradeStart=[{self.trade_start_ts}] isDebug=[{self.is_debug}] "
+            f"gateTake=[{self.gate_take}] "
             f"isMktOrder=[{self.is_mkt_order}] "
             f"liveTrade=[{self.live_trade}] mode=[{'LIVE' if self.live_trade else 'OBSERVE'}]")
 
@@ -505,11 +545,76 @@ class S4003LiveTrade:
         for b in bars:
             self.bars_df.loc[_et_naive(b.date)] = [
                 b.open, b.high, b.low, b.close, max(b.volume, 0.0)]
+        self.maybe_reload_config()
         if not has_new_bar:
             return
+        self.write_debug_log(f"hasNewBar=True;bar=[{self.bars_df.index[-1]}]")
         self._trim_rolling_history()
         self.evaluate_latest_bar()
         self.maybe_flush_db()
+
+    # ------------------------------------------------------------------
+    # FR-6 week-open gate + Friday flatten session rules
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _parse_hhmm(value):
+        hh, mm = str(value).split(":")[:2]
+        return time(int(hh), int(mm))
+
+    def _session_state(self, bar_dt):
+        """Session state for an ET-naive bar timestamp: 'in_session' (orders
+        allowed), 'closed' (week-open gate / weekend - warm-up only, no new
+        entries), or 'flatten' (Friday cmeCloseTime-5min .. cmeCloseTime -
+        force-flatten window, no new entries)."""
+        d = bar_dt.date()
+        wd = d.weekday()                    # Mon=0 .. Sun=6
+        if wd >= 5:
+            return "closed"                 # weekend: idle, warm-up only
+        if wd == 0 and bar_dt.time() < self._cme_open_t:
+            return "closed"                 # before Monday cmeOpenTime
+        if wd == 4:
+            close_dt = datetime.combine(d, self._cme_close_t)
+            if bar_dt >= close_dt:
+                return "closed"             # after Friday cmeCloseTime
+            if bar_dt >= close_dt - timedelta(minutes=5):
+                return "flatten"            # last 5 minutes before Friday close
+        return "in_session"
+
+    def _cancel_pending_entry_parents(self, bar_dt):
+        """Friday flatten (FR-6/§4): cancel every unfilled entry parent (and
+        its bracket children) for the symbol, even when no position is open,
+        so a pending parent can never fill into the close. Mirrors the AFL
+        cancel_pending_order semantics (PreSubmitted/Submitted orders)."""
+        symbol = (getattr(self.contract, "symbol", None)
+                  or getattr(self.contract, "localSymbol", None)
+                  or str(self.contract))
+        cancelled = 0
+        try:
+            open_trades_fn = getattr(self.ib, "openTrades", None)
+            trades = list(open_trades_fn()) if callable(open_trades_fn) else []
+            for trade in trades:
+                order_symbol = getattr(getattr(trade, "contract", None),
+                                       "symbol", None)
+                status = getattr(getattr(trade, "orderStatus", None),
+                                 "status", None)
+                if order_symbol != symbol:
+                    continue
+                if status not in ("PreSubmitted", "Submitted",
+                                  "PendingSubmit", "ApiPending"):
+                    continue
+                self.ib.cancelOrder(trade.order)
+                cancelled += 1
+                self.write_signal_log(
+                    f"Friday flatten: cancelled unfilled order "
+                    f"{getattr(trade.order, 'orderId', '?')} for {symbol}")
+        except Exception as e:
+            self.write_signal_log(
+                f"Friday flatten: cancel open orders failed for {symbol}: [{e}]")
+            return
+        self.write_signal_log(
+            f"Friday flatten (cmeCloseTime {self.cme_close_time} - 5 min): "
+            f"{cancelled} unfilled order(s) cancelled for {symbol} "
+            f"(entry parents and bracket children)")
 
     # ------------------------------------------------------------------
     # strategy evaluation on the latest bar change (walkforward engine path)
@@ -521,7 +626,10 @@ class S4003LiveTrade:
         live-start bar, and derive order actions from the engine's
         trade-list diff. Entry signals come from the last CLOSED bar
         (buySig/shortSig are shifted), so the partial current bar never
-        contaminates them. Returns the action dict taken, or None."""
+        contaminates them. gateTake=false (the daily walk-forward gate,
+        FR-6) masks the current ET day's entry signals: no new entries
+        that day, open-position exits unaffected. Returns the action dict
+        taken, or None."""
         df = self.bars_df
         if df.empty:
             return None
@@ -537,11 +645,58 @@ class S4003LiveTrade:
             return None
 
         sig = self.prepare_fn(df.iloc[-self.lookback_bars:])
-        if not self._passes_rf_gate(sig):
-            # mask the just-opened bar's entries so engine state and orders
-            # stay consistent (hook is unwired - always True today)
-            sig.iloc[-1, sig.columns.get_loc("buySig")] = 0
-            sig.iloc[-1, sig.columns.get_loc("shortSig")] = 0
+        # raw (pre-mask) entry signals of the just-opened bar, for logging
+        raw_buy = int(sig["buySig"].iloc[-1])
+        raw_short = int(sig["shortSig"].iloc[-1])
+        gate_note = ""
+        if not self.gate_take:
+            # daily walk-forward gate (FR-6): gateTake=false = no new
+            # entries today. Mask EVERY entry signal of the current ET date
+            # (not just the last bar - the window slides, so a masked bar's
+            # signal would reappear on the next evaluation). Signals from
+            # earlier days stay, so positions entered before today keep
+            # their n1/force exits; broker brackets are unaffected.
+            today_pos = np.nonzero(sig.index.date == cur_dt.date())[0]
+            if len(today_pos):
+                sig.iloc[today_pos, sig.columns.get_loc("buySig")] = 0
+                sig.iloc[today_pos, sig.columns.get_loc("shortSig")] = 0
+            if raw_buy or raw_short:
+                gate_note = " (gateTake=false, entry suppressed)"
+                self.write_signal_log(
+                    f"gateTake=false: suppressed new "
+                    f"{'BUY' if raw_buy else 'SHORT'} entry on bar [{cur_dt}]")
+        state = self._session_state(cur_dt)
+        if state == "flatten" and self._last_flatten_date != cur_dt.date():
+            self._last_flatten_date = cur_dt.date()
+            # Friday flatten (FR-6/§4): cancel every unfilled entry parent
+            # (and its bracket children) even when no position is open, then
+            # force-exit any open position (Day-TIF exit leg at the last
+            # completed 1-min close); fire at most once per Friday.
+            self._cancel_pending_entry_parents(cur_dt)
+            if self.position != 0:
+                close_px = float(sig["Close"].iloc[-2]) if len(sig) > 1 else float(sig["Close"].iloc[-1])
+                self.write_signal_log(
+                    f"Friday flatten (cmeCloseTime {self.cme_close_time} - 5 min): "
+                    f"force exit at last completed bar close {close_px:.2f}")
+                action = self._exit_order("Long" if self.position > 0 else "Short",
+                                          "friday_flatten", cur_dt, close_px)
+                self.open_trade = None
+                self._write_bar_debug(cur_dt, raw_buy, raw_short, action)
+                return action
+        # Always mask out-of-session bars (week-open gate / weekend / Friday
+        # flatten window): a pre-open or closed-window signal must not open a
+        # trade later when the window slides back in-session. In-session bars
+        # keep their signals, so earlier positions keep their n1/force exits.
+        out_pos = [i for i, dt in enumerate(sig.index)
+                   if self._session_state(dt) != "in_session"]
+        if out_pos:
+            sig.iloc[out_pos, sig.columns.get_loc("buySig")] = 0
+            sig.iloc[out_pos, sig.columns.get_loc("shortSig")] = 0
+        if state != "in_session" and (raw_buy or raw_short):
+            gate_note = f" (session gate {state}, entry suppressed)"
+            self.write_signal_log(
+                f"session gate ({state}): suppressed new "
+                f"{'BUY' if raw_buy else 'SHORT'} entry on bar [{cur_dt}]")
         # same per-window inputs as S4003_walkforward._window_data: python
         # lists with entry signals before trade_start_ts zeroed (the mask
         # strategyS4003._simulate applies for trade_start_ts)
@@ -555,12 +710,10 @@ class S4003LiveTrade:
         for i in range(pre):
             buy0[i] = 0
             shr0[i] = 0
-        raw_buy = buy0[-1]
-        raw_short = shr0[-1]
         if raw_buy:
-            self._last_engine_event = "BUY"
+            self._last_engine_event = "BUY" + gate_note
         elif raw_short:
-            self._last_engine_event = "SHORT"
+            self._last_engine_event = "SHORT" + gate_note
         trades, _eq = _simulate_fast(
             sig["Open"].tolist(), sig["High"].tolist(), sig["Low"].tolist(),
             sig["Close"].tolist(), sig["atr14"].tolist(),
@@ -701,9 +854,93 @@ class S4003LiveTrade:
         if trade is None:
             self.open_trade = None
             self.position = 0
+            # FR-6 open-position deferral: apply pending w1/n1 once flat
+            if self._pending_w1n1 is not None:
+                w1, n1 = self._pending_w1n1
+                self._pending_w1n1 = None
+                self._apply_w1n1(w1, n1, source="reload (flat)")
         else:
             self.open_trade = dict(trade, ghost=ghost)
             self.position = 1 if trade["type"] == "Long" else -1
+
+    # ------------------------------------------------------------------
+    # FR-6 config reload: every 15 wall-clock minutes (minute 0/15/30/45 ET)
+    # ------------------------------------------------------------------
+    def _apply_w1n1(self, w1, n1, source="reload"):
+        self.w1 = float(w1)
+        self.n1 = int(n1)
+        strategyS4003.profit_mult = self.w1
+        strategyS4003.stop_period1 = self.n1
+        self.write_signal_log(f"config {source}: applied w1={self.w1} n1={self.n1}")
+
+    def maybe_reload_config(self, now=None, config_path=None):
+        """Re-read config.yaml every 15 wall-clock minutes (minute 0/15/30/45
+        ET). Whitelisted keys (w1, n1, gateTake, isDebug) are validated and
+        applied as one unit - if any is missing/invalid, none of them change
+        (last good values kept, error logged). Other key changes log a
+        'restart required to apply' warning and keep the startup value.
+        w1/n1 are deferred while a position is open; gateTake and isDebug
+        apply immediately."""
+        now = now or datetime.now(ET)
+        slot = (now.date(), now.hour, now.minute // 15)
+        if slot == self._last_reload_slot:
+            return
+        self._last_reload_slot = slot
+        path = (Path(config_path) if config_path else
+                _ROOT / "VS_4000_strategy" / "VS_4003_20260827_ES" / "config.yaml")
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                all_cfg = yaml.safe_load(f) or {}
+            cfg = all_cfg.get("Live Trade") or {}
+            if not cfg:
+                raise ValueError("Live Trade section missing/empty")
+            wf = all_cfg.get("WalkForward Test") or {}
+            g1 = (wf.get("param1") or {}).get("grid") or [1.5, 2.5]
+            g2 = (wf.get("param2") or {}).get("grid") or [10, 25]
+            w1 = float(cfg["w1"])
+            n1 = int(cfg["n1"])
+            if not isinstance(cfg.get("gateTake"), bool):
+                raise ValueError("gateTake must be boolean")
+            gate = cfg["gateTake"]
+            if not (min(g1) <= w1 <= max(g1)):
+                raise ValueError(f"w1={w1} outside grid span [{min(g1)}, {max(g1)}]")
+            if not (min(g2) <= n1 <= max(g2)):
+                raise ValueError(f"n1={n1} outside grid span [{min(g2)}, {max(g2)}]")
+            if "isDebug" in cfg and not isinstance(cfg["isDebug"], bool):
+                raise ValueError("isDebug must be boolean")
+        except Exception as e:
+            self.write_signal_log(f"config reload ERROR (kept last good values): [{e}]")
+            return
+
+        for k, v in cfg.items():
+            if k in ("w1", "n1", "gateTake", "isDebug"):
+                continue
+            if k in self._reload_warned_keys:
+                continue
+            if k in self._startup_cfg and self._startup_cfg[k] != v:
+                self._reload_warned_keys.add(k)
+                self.write_signal_log(
+                    f"config reload: {k} changed ({self._startup_cfg[k]} -> {v}); "
+                    f"restart required to apply - keeping startup value")
+            elif k not in self._startup_cfg:
+                self._reload_warned_keys.add(k)
+                self.write_signal_log(
+                    f"config reload: new key {k}={v}; restart required to apply - ignoring")
+
+        if bool(cfg.get("isDebug", self.is_debug)) != self.is_debug:
+            self.is_debug = bool(cfg["isDebug"])
+            self.write_signal_log(f"config reload: isDebug={self.is_debug}")
+        if gate != self.gate_take:
+            self.gate_take = gate
+            self.write_signal_log(f"config reload: gateTake={gate}")
+        if (w1, n1) != (self.w1, self.n1):
+            if self.position != 0:
+                self._pending_w1n1 = (w1, n1)
+                self.write_signal_log(
+                    f"config reload: w1/n1=({w1}, {n1}) stored as pending; "
+                    f"applies when the engine is flat (open-position deferral)")
+            else:
+                self._apply_w1n1(w1, n1)
 
     @staticmethod
     def _entry_prices(sig, entry_dt):
@@ -754,6 +991,7 @@ class S4003LiveTrade:
             "numContracts": self.position_size,
             "ibControllerTickSize": self.ib_controller_tick_size,
             "isIntraDay": self.is_intra_day,
+            "orderTimeoutSec": self.order_timeout_sec,
             "isMktOrder": self.is_mkt_order,
             "maxNumTickSize4BuyShortSlippage": self.max_tick_buy_short_slip,
             "maxNumTickSize4StpLmtOrderSlippage": self.max_tick_stp_lmt_slip,
@@ -781,6 +1019,7 @@ class S4003LiveTrade:
                     self.is_intra_day, self.is_mkt_order,
                     self.max_tick_buy_short_slip, self.max_tick_stp_lmt_slip,
                     self.symbol_type,
+                    orderTimeoutSec=self.order_timeout_sec,
                     port=self.trade_port, host=self.trade_host,
                     client_id=self.client_id))
             except Exception as e:  # never let a broker error kill the stream

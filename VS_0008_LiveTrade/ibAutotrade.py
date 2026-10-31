@@ -13,8 +13,11 @@ of truth for the trading logic.
 import datetime
 import os
 import time
+from zoneinfo import ZoneInfo
 
 from ib_insync import IB, LimitOrder, MarketOrder, StopLimitOrder, StopOrder
+
+_TZ_ET = ZoneInfo("America/New_York")
 
 LOG_FILE = (r"C:\Project\ProjectLife\VSCode Algo Workspace DataFile"
             r"\trade_log\TWSTrade111.log")
@@ -132,7 +135,8 @@ class AutoTrade:
             min_len = min(len(symbol), len(order_symbol))
             symbol_match = (order_symbol == symbol) or (
                 symbol[:min_len] == order_symbol[:min_len] and min_len >= 2)
-            if symbol_match and status in ("PreSubmitted", "Submitted"):
+            if symbol_match and status in ("PreSubmitted", "Submitted",
+                                           "PendingSubmit", "ApiPending"):
                 self.ib.cancelOrder(trade.order)
                 rs = True
                 self.write_line(f"cancelPendingOrder. order cancelled. symbol=[{symbol}]. "
@@ -268,7 +272,7 @@ def doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price,
              max_num_tick_size4_buy_short_slippage,
              max_num_tick_size4_stp_lmt_order_slippage, symbol_type,
              *, port=4002, host="127.0.0.1", client_id=1,
-             connect_retries=3, connect_sleep_sec=2):
+             connect_retries=3, connect_sleep_sec=2, orderTimeoutSec=300):
     """Faithful port of AFL doTrade00 (autoTrade.afl lines 1480-2176).
 
     `auto_trade` may be None (an `AutoTrade` is then created and connected
@@ -276,6 +280,12 @@ def doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price,
     `AutoTrade` instance, or a raw ib_insync `IB` instance (wrapped).
     Connection errors are retried `connect_retries` times with
     `connect_sleep_sec` seconds between attempts.
+
+    Time-in-force (PRD FR-6): entry parent orders (including the entry leg
+    of a reversal) are GTD with goodTillDate = submit time + orderTimeoutSec
+    (ET); bracket stop-loss/profit-take children are always GTC; plain
+    sell/cover exits are Day. `is_intra_day` is reserved and ignored - it no
+    longer changes any TIF.
 
     Returns 1 if any order action was placed, else 0.
     """
@@ -380,7 +390,15 @@ def doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price,
     auto_trade.log_order_status()
 
     order_id = -2
-    tif = "Day" if is_intra_day else "GTC"
+    # FR-6 per-leg time-in-force (is_intra_day is reserved and ignored):
+    # entry parent (incl. reversal entry leg) GTD expiring at submit time +
+    # orderTimeoutSec; bracket children always GTC; plain sell/cover exits Day.
+    parent_tif = "GTD"
+    good_till_date = (datetime.datetime.now(_TZ_ET)
+                      + datetime.timedelta(seconds=orderTimeoutSec)
+                      ).strftime("%Y%m%d %H:%M:%S")
+    child_tif = "GTC"
+    exit_tif = "Day"
 
     def _writeback_quota():
         auto_trade.ibvar_qta = max(quota, 0)
@@ -396,10 +414,10 @@ def doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price,
             ib.sleep(0.5)
         qty = int(abs(curr_position_size))
         if is_mkt_order:
-            sell_trade = ib.placeOrder(contract, MarketOrder("SELL", qty, tif=tif))
+            sell_trade = ib.placeOrder(contract, MarketOrder("SELL", qty, tif=exit_tif))
         else:
             sell_trade = ib.placeOrder(
-                contract, LimitOrder("SELL", qty, _round_child_prices(LIMIT_PRICE_SELL, tick), tif=tif))
+                contract, LimitOrder("SELL", qty, _round_child_prices(LIMIT_PRICE_SELL, tick), tif=exit_tif))
         order_id = sell_trade.order.orderId
         auto_trade.write_line(f"After sell. return rs = 1. Sell order id = [{order_id}]")
         rs = 1
@@ -414,10 +432,10 @@ def doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price,
             ib.sleep(0.5)
         qty = int(abs(curr_position_size))
         if is_mkt_order:
-            cover_trade = ib.placeOrder(contract, MarketOrder("BUY", qty, tif=tif))
+            cover_trade = ib.placeOrder(contract, MarketOrder("BUY", qty, tif=exit_tif))
         else:
             cover_trade = ib.placeOrder(
-                contract, LimitOrder("BUY", qty, _round_child_prices(LIMIT_PRICE_BUY, tick), tif=tif))
+                contract, LimitOrder("BUY", qty, _round_child_prices(LIMIT_PRICE_BUY, tick), tif=exit_tif))
         order_id = cover_trade.order.orderId
         auto_trade.write_line(f"After cover. return rs = 1. Cover order id = [{order_id}]")
         rs = 1
@@ -433,12 +451,13 @@ def doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price,
                               f"[{stop_loss_price:.4f}][{profit_take_price:.4f}]"
                               f"[{stp_lmt_order_price:.4f}]")
         if is_mkt_order:
-            parent = MarketOrder("BUY", qty1, tif=tif)
+            parent = MarketOrder("BUY", qty1, tif=parent_tif)
         else:
             parent = LimitOrder("BUY", qty1,
-                                _round_child_prices(LIMIT_PRICE_BUY, tick), tif=tif)
-        stop_child = _stop_child("SELL", qty1, STOP_PRICE_BUY, stp_lmt_order_price, tif)
-        profit_child = (LimitOrder("SELL", qty1, PROFIT_TAKING_PRICE_BUY, tif=tif)
+                                _round_child_prices(LIMIT_PRICE_BUY, tick), tif=parent_tif)
+        parent.goodTillDate = good_till_date
+        stop_child = _stop_child("SELL", qty1, STOP_PRICE_BUY, stp_lmt_order_price, child_tif)
+        profit_child = (LimitOrder("SELL", qty1, PROFIT_TAKING_PRICE_BUY, tif=child_tif)
                         if is_perform_profit_taking else None)
         parent_trade = _place_bracket(auto_trade, contract, parent, stop_child, profit_child)
         order_id = parent_trade.order.orderId
@@ -456,12 +475,13 @@ def doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price,
                               f"[{stop_loss_price:.4f}][{profit_take_price:.4f}]"
                               f"[{stp_lmt_order_price:.4f}]")
         if is_mkt_order:
-            parent = MarketOrder("SELL", qty1, tif=tif)
+            parent = MarketOrder("SELL", qty1, tif=parent_tif)
         else:
             parent = LimitOrder("SELL", qty1,
-                                _round_child_prices(LIMIT_PRICE_SELL, tick), tif=tif)
-        stop_child = _stop_child("BUY", qty1, STOP_PRICE_SELL, stp_lmt_order_price, tif)
-        profit_child = (LimitOrder("BUY", qty1, PROFIT_TAKING_PRICE_SHORT, tif=tif)
+                                _round_child_prices(LIMIT_PRICE_SELL, tick), tif=parent_tif)
+        parent.goodTillDate = good_till_date
+        stop_child = _stop_child("BUY", qty1, STOP_PRICE_SELL, stp_lmt_order_price, child_tif)
+        profit_child = (LimitOrder("BUY", qty1, PROFIT_TAKING_PRICE_SHORT, tif=child_tif)
                         if is_perform_profit_taking else None)
         parent_trade = _place_bracket(auto_trade, contract, parent, stop_child, profit_child)
         order_id = parent_trade.order.orderId
@@ -483,13 +503,14 @@ def doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price,
                               f"[{stp_lmt_order_price:.4f}]")
         qty2 = 2 * qty1
         if is_mkt_order:
-            parent = MarketOrder("BUY", qty2, tif=tif)
+            parent = MarketOrder("BUY", qty2, tif=parent_tif)
         else:
             parent = LimitOrder("BUY", qty2,
-                                _round_child_prices(LIMIT_PRICE_BUY, tick), tif=tif)
+                                _round_child_prices(LIMIT_PRICE_BUY, tick), tif=parent_tif)
+        parent.goodTillDate = good_till_date
         # reversal children use a plain stop (AFL places STP with limit 0)
-        stop_child = StopOrder("SELL", qty1, STOP_PRICE_BUY, tif=tif)
-        profit_child = (LimitOrder("SELL", qty1, PROFIT_TAKING_PRICE_BUY, tif=tif)
+        stop_child = StopOrder("SELL", qty1, STOP_PRICE_BUY, tif=child_tif)
+        profit_child = (LimitOrder("SELL", qty1, PROFIT_TAKING_PRICE_BUY, tif=child_tif)
                         if is_perform_profit_taking else None)
         parent_trade = _place_bracket(auto_trade, contract, parent, stop_child, profit_child)
         order_id = parent_trade.order.orderId
@@ -512,13 +533,14 @@ def doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price,
                               f"[{profit_take_price:.4f}]")
         qty2 = 2 * qty1
         if is_mkt_order:
-            parent = MarketOrder("SELL", qty2, tif=tif)
+            parent = MarketOrder("SELL", qty2, tif=parent_tif)
         else:
             parent = LimitOrder("SELL", qty2,
-                                _round_child_prices(LIMIT_PRICE_SELL, tick), tif=tif)
+                                _round_child_prices(LIMIT_PRICE_SELL, tick), tif=parent_tif)
+        parent.goodTillDate = good_till_date
         # reversal children use a plain stop (AFL places STP with limit 0)
-        stop_child = StopOrder("BUY", qty1, STOP_PRICE_SELL, tif=tif)
-        profit_child = (LimitOrder("BUY", qty1, PROFIT_TAKING_PRICE_SHORT, tif=tif)
+        stop_child = StopOrder("BUY", qty1, STOP_PRICE_SELL, tif=child_tif)
+        profit_child = (LimitOrder("BUY", qty1, PROFIT_TAKING_PRICE_SHORT, tif=child_tif)
                         if is_perform_profit_taking else None)
         parent_trade = _place_bracket(auto_trade, contract, parent, stop_child, profit_child)
         order_id = parent_trade.order.orderId
@@ -536,23 +558,25 @@ def do_trade_stock0(auto_trade, contract, buy, sell, short, cover, limit_price,
                     stop_loss_price, profit_take_price, num_contracts,
                     ib_controller_tick_size, is_intra_day, is_mkt_order,
                     max_num_tick_size4_buy_short_slippage,
-                    max_num_tick_size4_stp_lmt_order_slippage):
+                    max_num_tick_size4_stp_lmt_order_slippage, orderTimeoutSec=300):
     """AFL doTradeStock0 wrapper: symbol_type = 2 (stock)."""
     return doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price,
                     stop_loss_price, profit_take_price, num_contracts,
                     ib_controller_tick_size, is_intra_day, is_mkt_order,
                     max_num_tick_size4_buy_short_slippage,
-                    max_num_tick_size4_stp_lmt_order_slippage, 2)
+                    max_num_tick_size4_stp_lmt_order_slippage, 2,
+                    orderTimeoutSec=orderTimeoutSec)
 
 
 def do_trade_future0(auto_trade, contract, buy, sell, short, cover, limit_price,
                      stop_loss_price, profit_take_price, num_contracts,
                      ib_controller_tick_size, is_intra_day, is_mkt_order,
                      max_num_tick_size4_buy_short_slippage,
-                     max_num_tick_size4_stp_lmt_order_slippage):
+                     max_num_tick_size4_stp_lmt_order_slippage, orderTimeoutSec=300):
     """AFL doTradeFuture0 wrapper: symbol_type = 1 (future)."""
     return doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price,
                     stop_loss_price, profit_take_price, num_contracts,
                     ib_controller_tick_size, is_intra_day, is_mkt_order,
                     max_num_tick_size4_buy_short_slippage,
-                    max_num_tick_size4_stp_lmt_order_slippage, 1)
+                    max_num_tick_size4_stp_lmt_order_slippage, 1,
+                    orderTimeoutSec=orderTimeoutSec)

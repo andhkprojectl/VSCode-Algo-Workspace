@@ -52,7 +52,7 @@ def _emptyResult() -> pd.DataFrame:
 # if not continous future, provide futureExpireDate, e.g. "202609" for NQU6-CME-FUT
 #
 # include not only stock but also future
-def getAllTypesTicketDataWithTimeFromIB(conn1, symbolName, startDate, startTime, endDate, endTime, period1, tickerType, isConFuture= True, futureExpireDate=None, futureExchange=None):
+def getAllTypesTicketDataWithTimeFromIB(conn1, symbolName, startDate, startTime, endDate, endTime, period1, tickerType, isConFuture= True, futureExpireDate=None, futureExchange=None, port=4002):
     """
     Fetches historical intraday market data from Interactive Brokers, 
     chunking requests into maximum 16-day blocks to handle IB API limits.
@@ -61,8 +61,7 @@ def getAllTypesTicketDataWithTimeFromIB(conn1, symbolName, startDate, startTime,
     # 1. Handle Connection
     if conn1 is None or not conn1.isConnected():
         conn1 = IB()
-        # conn1.connect('127.0.0.1', 4002, clientId=1) # IB gateway (paper)
-        conn1.connect('127.0.0.1', 7497, clientId=1) # IB TWS (paper)
+        conn1.connect('127.0.0.1', port, clientId=1)
 
     # 2. Parse Dates and Times (interpreted as US/Eastern, matching DB timestamps)
     start_time_clean = startTime.replace(':', '')

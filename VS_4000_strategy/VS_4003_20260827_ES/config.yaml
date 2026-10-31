@@ -30,7 +30,7 @@ Strategy:
   startDate: '2026-09-01 00:00:00'
   endDate: '2026-09-30 23:59:59'
   endDayInclusive: true
-  liveTrade: false              # master switch - must stay false until all tests pass
+  liveTrade: true              # reserve this value, always set to true; liveTrade is controlled by T4.1 Live Trade section
 
 # --- T2.1: "4 Walk Forward Test/S4003_walkforward.py" (rolling IIS -> OOS) ---
 WalkForward Test:
@@ -40,12 +40,12 @@ WalkForward Test:
 #  analysisEnd: '2026-09-11 23:59:59'
 #  analysisEnd: '2026-10-06 23:59:59'
   analysisStart: '2026-09-01 00:00:00'
-  analysisEnd: '2026-09-30 23:59:59'
+  analysisEnd: '2026-10-31 23:59:59'
   iisDays: 14                   # in-sample window, trading days
   oosDays: 1                    # out-of-sample window, trading days
   oosStepDays: 1                # roll-forward step, calendar days
   rollingWindow: true
-  endDateIsOOS: 0             # 1 = analysisEnd is the last OOS day (last results row has OOS date = analysisEnd)
+  endDateIsOOS: 1             # 1 = analysisEnd is the last OOS day (last results row has OOS date = analysisEnd)
                                 # 0 = analysisEnd is the last IS day (extra final results row: blank OOS date,
                                 #     w1/n1 selected for the next trading day; OOS columns blank until bars exist)
   calibDays: 28                 # calibration window before first fold (gate selection)
@@ -53,7 +53,7 @@ WalkForward Test:
   gateWrGrid: [0.0, 40.0, 45.0, 50.0, 55.0, 60.0]   # IS win-rate gate candidates (%)
   gateMinTaken: 3               # min taken mini-OOS days for a viable gate
   minIsTrades: 5                # min in-sample trades for a param set to be selectable
-  winRateTarget: 65.0           # PASS/MISS threshold (%)
+  winRateTarget: 60.0           # PASS/MISS threshold (%) - same value as the PRD section 4 walk-forward acceptance win rate
   lookbackBars: 100             # engine warm-up bars kept before each simulated window
   param1:                       # w1 - profit take weight
     name: w1
@@ -63,15 +63,15 @@ WalkForward Test:
     grid: [10, 15, 20, 25]
   fixedParam:                   # e1 - entry limit-offset divisor (fixed from calibration best)
     name: e1
-    grid: [4.0, 5.0]
+    grid: [4.0]                 # single value -> e1 is never selected as a tuned param
   outputFolder: C:/Project/ProjectLife/VSCode Algo Workspace DataFile/VS_4003_20260827_ES/walkForwardTestResult
 
 # --- T2.2: "3 BackTest/S4003_backtest.py" ---
 Backtest Test:
   symbolName: ES
   tableName: ticker1Min
-  startDate: '2025-10-01 00:00:00'                 # empty = use DB min datetime for the ticker
-  endDate: '2026-09-30 23:59:59'   # empty = use DB max datetime for the ticker
+  startDate: '2025-10-16 00:00:00'                 # empty = use DB min datetime for the ticker
+  endDate: '2026-10-16 23:59:59'   # empty = use DB max datetime for the ticker
   initCapital: 80000.0
   commissionPerTrade: 14.50
   positionSize: 1
@@ -80,10 +80,9 @@ Backtest Test:
   minTrain: 20                  # min training samples per fold
   seed: 42
   topK: 3
-  rfNEstimators: 60             # RF trees per fold; lower = faster, coarser gate (speed knob)
   w1Grid: [1.5, 2.0, 2.5]       # take-profit multiple grid, phase A (w1)
   n1Grid: [10, 15, 20, 25]      # N-bar stop grid, phase A (n1)
-  e1Grid: [4.0, 5.0]            # entry limit-offset divisor grid, phase A (e1)
+  e1Grid: [4.0]                 # entry limit-offset divisor grid, phase A (e1) - pinned: e1 is a fixed design constant (FR-4 / design line 5), so phase A tunes only w1 x n1
   stn1Grid: [1, 2, 3, null]     # daily win stop: block entries once today's wins > stn1
   sln1Grid: [1, 2, 3, null]     # daily loss stop: block entries once today's losses > sln1
   targetNetIncrease: 0.15
@@ -96,8 +95,8 @@ Backtest Test:
 LookAhead Test:
   symbolName: ES
   tableName: ticker1Min
-  startDate: ''
-  endDate: ''
+  startDate: '2025-10-16 00:00:00'
+  endDate: '2026-10-16 23:59:59'
   maxTruncationTests: 200       # sampled truncation points (even spacing + baseline signal bars)
   truncationCompareBars: 50     # rows compared against baseline per truncated run
   minTestBarIndex: 200          # skip the warmup head of the series
@@ -108,8 +107,8 @@ LookAhead Test:
 MonteCarlo Test:
   symbolName: ES
   tableName: ticker1Min
-  startDate: ''
-  endDate: ''
+  startDate: '2025-10-16 00:00:00'
+  endDate: '2026-10-16 23:59:59'
   numRuns: 5000                 # number of simulated equity paths
   randomSeed: 42                # numpy RNG seed for reproducible resampling
   initCapital: 80000.0
@@ -123,24 +122,23 @@ Live Trade:
   futureExchange: CME
   timeFrame: 1min
   tableName: ticker1Min
-  initMonths: 6                   # FR-6 init: months of 1-min history loaded from MariaDB at start
+  initMonths: 3                  # FR-6 init: months of 1-min history loaded from MariaDB at start
   tradeHost: 127.0.0.1
-  tradePort: 4002               # 4002 = IB Gateway paper, 7497 = TWS paper, 4001/7496 = live
+  # tradePort: 4002               # 4002 = IB Gateway paper, 7497 = TWS paper, 4001/7496 = live
+  tradePort: 7497               # 4002 = IB Gateway paper, 7497 = TWS paper, 4001/7496 = live
   clientId: 1
   positionSize: 1
   initCapital: 80000.0
   tickSize: 0.25                  # FR-7: ES tick size (doTrade0 uses ibControllerTickSize = tickSize * 10000)
   pointValue: 50.0                # FR-7: USD per index point (ES); overrides Strategy pointValue live
-  liveTrade: false              # flip to true only after backtest/walkforward/other tests pass
   isDebug: true                 # FR-7: write per-new-bar details to outputFolder/trade_debug.log
   executionTableName: tradeExecution  # MariaDB table for actual IB execution/fill details
   # fixed walkforward parameters (TASKS.md T4.1 / PRD FR-6): copy the latest
   # walkforward-selected w1/n1 here before going live
-  w1: 1.5                       # profit take weight -> strategyS4003.profit_mult
-  n1: 15                        # max open position period (bars) -> strategyS4003.stop_period1
-  e1: 4.0                       # entry limit-offset divisor -> strategyS4003.entry_limit_atr_frac
+  w1: 2.0                       # profit take weight -> strategyS4003.profit_mult
+  n1: 10                       # max open position period (bars) -> strategyS4003.stop_period1
+  gateTake: true                # FR-6 daily SOP: copy the walkforward blank-OOS row's `taken` flag; false = suppress new BUY/SHORT entries today (exits/brackets unaffected)
   lookbackBars: 3000            # rolling warm-up window per evaluation (~2 trading days of 1-min bars)
-  modelFile: C:/Project/ProjectLife/VSCode Algo Workspace DataFile/VS_4003_20260827_ES/backTestResult/S4003_4_randomforest_model.pkl
   # FR-6 init gap backfill (ingest.py logic: ibMarketData.getAllTypesTicketDataWithTimeFromIB)
   isConFuture: true             # continuous future; false = specific contract (futureExpireDate)
   futureExpireDate: null        # e.g. "202609"; only used when isConFuture = false
@@ -151,7 +149,11 @@ Live Trade:
   # doTrade0 order parameters (VS_0008_liveTrade/ibAutotrade.py)
   symbolType: 1                 # 1 = future, 2 = stock
   isIntraDay: true              # order TIF Day (false = GTC)
-  isMktOrder: true              # FR-6: market entries/exits; live simulation also uses market-entry fills
+  isMktOrder: false              # FR-6: market entries/exits; live simulation also uses market-entry fills
   maxNumTickSize4BuyShortSlippage: 4
   maxNumTickSize4StpLmtOrderSlippage: 4
   outputFolder: C:/Project/ProjectLife/VSCode Algo Workspace DataFile/VS_4003_20260827_ES/liveTrade
+  orderTimeoutSec: 300          # timeout time of order pass to IB API is 30 seconds
+  cmeOpenTime: "09:30"      # Monday session open, ET
+  cmeCloseTime: "17:00"     # Friday session close, ET
+  liveTrade: true

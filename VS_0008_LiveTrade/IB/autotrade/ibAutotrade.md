@@ -95,13 +95,14 @@ def doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price,
 | `profit_take_price` | float | Profit-target price; `<= 0` disables the profit-take child |
 | `num_contracts` | int | Order quantity |
 | `ib_controller_tick_size` | float | Tick size × 10000 (AFL convention); `/ 10000` gives the actual tick |
-| `is_intra_day` | bool | `True` → TIF `Day`, `False` → TIF `GTC` |
+| `is_intra_day` | bool | Reserved, ignored (FR-6): entry parent is always GTD (`goodTillDate` = submit + `orderTimeoutSec`), bracket children always GTC, plain sell/cover exits Day |
 | `is_mkt_order` | bool | `True` → market parent order, else limit |
 | `max_num_tick_size4_buy_short_slippage` | int | Ticks of slippage added to the entry limit price |
 | `max_num_tick_size4_stp_lmt_order_slippage` | int | Ticks for the stop-limit offset; `>= 1` converts the stop child to STP LMT, `< 1` keeps a plain STP |
 | `symbol_type` | int | 1 = future, 2 = stock (AFL `sybmolType` typo normalized) |
 | `port` / `host` / `client_id` | keyword-only | IB connection params; defaults `4002` / `127.0.0.1` / `1` (IB Gateway) |
 | `connect_retries` / `connect_sleep_sec` | keyword-only | Retry attempts (default 3) and seconds between them (default 2) |
+| `orderTimeoutSec` | keyword-only | Seconds until the entry parent GTD expires (default 300); bracket children stay GTC regardless |
 
 ### Return value
 
@@ -259,8 +260,9 @@ rs = doTrade0(None, contract, True, False, False, False,
    (default 4002); failures retry `connect_retries` times and return 0
    without orders; a provided disconnected instance reconnects.
 4. Order-construction parity vs AFL: six order paths (incl. 2×-qty reversal
-   parent with 1×-qty children), entry type per `is_mkt_order`, Day/GTC per
-   `is_intra_day`, limit sign per side, stop/profit rounding directions per
+   parent with 1×-qty children), entry type per `is_mkt_order`, per-leg TIF
+   (GTD parent with `goodTillDate` = submit + `orderTimeoutSec`, GTC bracket
+   children, Day exits), limit sign per side, stop/profit rounding directions per
    side, stop child = `StopOrder` vs `StopLimitOrder` per stp-slippage
    threshold, transmit flags, cancel-pending before exits, conflict guards,
    stop-loss validation gating new entries.

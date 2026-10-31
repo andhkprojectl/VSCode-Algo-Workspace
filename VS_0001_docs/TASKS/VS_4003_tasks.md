@@ -1,0 +1,42 @@
+# TASKS — Build Order of strategy in folder VS_4003_20260827_ES
+
+## Phase 0 — Foundation
+
+- [x] T0.1 Create `VS_4000_strategy/VS_4003_20260827_ES/config.yaml`: local strategy configuration with one section per phase, used by later tasks: `Strategy` (T1.1), `WalkForward Test` (T2.1), `Backtest Test` (T2.2), `LookAhead Test` (T3.1), `MonteCarlo Test` (T3.2), `Live Trade` (T4.1). Parameter list per section follows PRD.md FR-7. Never store credentials in config.yaml; credentials stay in `VS_0002_config/.env`.
+
+
+## Phase 1 — Strategy
+
+- [x] T1.1 Implement `VS_4003_20260827_ES/2 Strategy/S4003_strategy.py`: Base on strategy in file `VS_4003_20260827_ES\1 Prelimary Test\S4003_7_randomforest_glm.py`,  copy strategy class used in S4003_7_randomforest_glm.py to this file, rename strategy class `strategyS4003V1` to `strategyS4003` (only store strategy class `strategyS4003`).  All parameter store in config file `VS_4003_20260827_ES/config.yaml` under section called `Strategy`. Do not depends on files within folder `1 Prelimary Test` anymore.
+
+## Phase 2 — Back Test and Walkforward Test
+
+- [x] T2.1 Implement `VS_4003_20260827_ES/4 Walk Forward Test/S4003_walkforward.py`: rolling IIS/OOS walk-forward on strategyS4003 with the OOS-day gate, parameters from `WalkForward Test` in `VS_4003_20260827_ES/config.yaml` and bars from MariaDB `ticker1Min`. Deterministic calibration and fold selection (PRD FR-4): exact calibration boundaries (calibDays in calendar days), tuned pair always w1 + n1 with e1 fixed at 4.0, stable spread/ranking tie-breaks, minIsTrades fallback flagged `is_fallback`, oosStepDays >= oosDays so OOS windows never overlap, pooled OOS verdict with zero-OOS-trades = MISS. endDateIsOOS: 1 = analysisEnd is the last OOS day; 0 = extra final blank-OOS row with next-day w1/n1 and gate_take for the daily SOP. Output to `C:/Project/ProjectLife/VSCode Algo Workspace DataFile/VS_4003_20260827_ES/walkForwardTestResult` (per-OOS-day metrics, gate comparison, trades, html with w1/n1 for the next OOS day). Acceptance runs use the §4 protocol (12-month window, >= 100 OOS trades); the daily live-update SOP uses a rolling 60-calendar-day window.
+
+- [x] T2.2 Implement `VS_4003_20260827_ES/3 BackTest/S4003_backtest.py`: two-phase (w1, n1, e1) grid + daily win/loss stops (stn1/sln1) + purged walk-forward RandomForest gate on strategyS4003, parameters from `Backtest Test` in `VS_4003_20260827_ES/config.yaml`, bars from MariaDB `ticker1Min`. e1Grid pinned to [4.0] (fixed design constant). Outputs: results CSV (reference_base/base(best params)/enhanced stats + targets + model metadata), model pkl, feature importance, html/trades/explore trio. RF gate and daily stops are backtest-only research (PRD FR-3); acceptance uses the reference_base run (pure-AFL, no stops/RF), with commission per round trip (14.50).
+
+
+
+## Phase 3 — Other Test
+
+- [x] T3.1 Implement `VS_4003_20260827_ES/5 OtherTest/S4003_lookAhead.py`: Call strategy class in file `S4003_strategy.py` to perform look ahead test. All parameter store in config file `VS_4003_20260827_ES/config.yaml` under section called `LookAhead Test`. Do not depends on files within folder `1 Prelimary Test` anymore. Look Ahead test output file from `S4003_lookAhead.py` to folder `C:/Project/ProjectLife/VSCode Algo Workspace DataFile/VS_4003_20260827_ES/lookAheadTestResult`, output html strategy contain look ahead issue or not, detail of look ahead issue. Data got from mariaDb, table ticker1Min
+
+- [x] T3.2 Implement `VS_4003_20260827_ES/5 OtherTest/S4003_monteCarlo.py`: Call strategy class in file `S4003_strategy.py` to perform monteCarlo test. All parameter store in config file `VS_4003_20260827_ES/config.yaml` under section called `MonteCarlo Test`. Do not depends on files within folder `1 Prelimary Test` anymore. monteCarlo test output file from `S4003_monteCarlo.py` to folder `C:/Project/ProjectLife/VSCode Algo Workspace DataFile/VS_4003_20260827_ES/monteCarloResult`, output html table of percentile 99%, 95%, 90%, 75%, 50% final equity, annual return, max draw down, %max draw down, equity chart, draw down chart, plus probability of success (final equity > initial balance) and probability of ruin (PRD FR-5). Data got from mariaDb, table ticker1Min
+
+## Phase 4 — Live Trading
+
+- [x] T4.1 Implement `VS_4000_strategy/VS_4003_20260827_ES/6 liveTrade/S4003_live.py`: initialize local in-memory dataframe, call IB function reqHistoricalData(keepUpToDate=True), if bar change, trigger call back function, run strategy logic base on `S4003_walkforward.py`, parameter w1, n1 got from config file config.yaml. If buy/short/sell/cover signal generate, call function `doTrade0` in file `VS_0008_liveTrade/ibAutotrade.py` to place market orders. All parameter store in config file `VS_4003_20260827_ES/config.yaml` under section called `Live Trade`. There is a parameter tradePort: tcp/ip port connecting to IB TWS or IB gateway. Do not depends on files within folder `1 Prelimary Test` anymore. live trade output file to folder `C:/Project/ProjectLife/VSCode Algo Workspace DataFile/VS_4003_20260827_ES/liveTrade`, output files include log file storing each buy/short/sell/cover record, debug log from doTrade0, and `trade_debug.log` controlled by `isDebug`; actual IB fills are stored in MariaDB `tradeExecution`. logic refer to `PRD.md` file FR-6 Live Trading. Also implemented: 15-min config reload (w1/n1/gateTake/isDebug, atomic, validity ranges, deferral to flat), week-open gate and Friday flatten with pending-parent cancellation semantics (PRD FR-6; pending-parent cancel-when-flat is T4.2), and doTrade0 per-leg TIF (GTD parent with orderTimeoutSec, GTC children, Day exits). Completed incl. T4.2 pending-parent cancellation.
+
+## Phase 5 — Hardening
+
+- [x] T5.1 Unit tests: database, strategy signals, order mapping (pytest). `6 liveTrade/test_S4003_live.py` (23 tests: order mapping, OBSERVE, debug logs, DB replay, gap backfill, DB flush, execution persistence, config reload, week-open gate, Friday flatten), `VS_0008_liveTrade/test/test_doTrade0_tif.py` (6 tests: GTD parent with goodTillDate, GTC children, Day exits, timeout override), `5 OtherTest/test_S4003_monteCarlo.py` (probability-of-success definition).
+- [x] T5.2 README with run instructions for all modes
+
+## Phase 6 — Risk Management
+- [x] T6.1 Risk controls per PRD: broker-side stop/profit brackets (GTC), n1-bar force exit, Friday flatten, week-open gate, gateTake day gate, position equality/ghost rules (VS_4003_design.md rule 9). All implemented incl. T4.2 pending-parent cancellation.
+- [x] T6.2 Data-completeness hole checker (PRD FR-1/FR-6 SOP): implement the ingest checker reporting missing 1-min bars per ET trading day (17:00-17:59 ET excluded), zero-bar weekday flags and the coverage-tail check; exit non-zero when holes remain so it can gate live startup. Fill via idempotent `ingest.py` upsert and re-check until zero holes. Offline DB-repair only; does not change no-backfill-on-reconnect.
+
+## Phase 7 — Acceptance / verification
+- [ ] T2.3 Run and sign off the §4 acceptance protocol: the SAME 12-month window for backtest (reference_base) and walk-forward (endDateIsOOS=1), >= 100 backtest trades and >= 100 OOS trades, plus look-ahead and Monte Carlo on that window. Record PASS / MISS / INSUFFICIENT SAMPLE before live.
+- [x] T4.2 Friday flatten hardening: at flatten time cancel every unfilled entry parent (and its bracket children) even when no position is open (PRD FR-6 and §4), so no pending parent can fill into the close. Add offline tests.
+- [x] T4.3 Paper-IB verification: re-run and extend T1001_x order tests for GTD parent / GTC children / Day exits and orderTimeoutSec forwarding, and sanity-run live on paper for week-open gate, Friday flatten and the 15-min reload. Required before any real-money use; enable `liveTrade: true` only after backtest, walk-forward and other tests pass (PRD §5). Verified on paper IB (port 4002, account DU1203580): bracket parent is GTD with goodTillDate = submit + orderTimeoutSec, bracket children GTC, cleanup works after fixing the PendingSubmit status filter in AutoTrade.cancel_pending_order and S4003_live._cancel_pending_entry_parents (IB returns PendingSubmit, which was previously not cancelled). Exit Day TIF covered by offline tests. A full live-session sanity run for session gates/reload is still recommended before real-money use (blocked by the WF acceptance MISS).

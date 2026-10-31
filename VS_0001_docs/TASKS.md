@@ -25,4 +25,6 @@
 ## STatus Overview
 | Subsystem  | File | Progress |
 | --- | --- | --- |
-| VS_4003 | [TASKS/VS_4003.md](TASKS/VS_4003.md) | 6/10 |
+| VS_4003 | [TASKS/VS_4003_tasks.md](TASKS/VS_4003_tasks.md) | 13/14 |
+| VS_0008_liveTrade (doTrade0 per-leg TIF + orderTimeoutSec) | done in code + offline tests | 1/1 |
+| VS_0006_dataFunc (hole checker for the FR-6 data-completeness SOP) | done in code + offline tests | 1/1 |

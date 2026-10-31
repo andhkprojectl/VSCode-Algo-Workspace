@@ -22,6 +22,55 @@ gets one extra final row with a blank OOS date carrying the w1/n1 selected
 for the next trading day (its OOS columns are blank - no bars in MariaDB
 yet).
 
+Deterministic calibration and fold-selection rules (PRD FR-4)
+-------------------------------------------------------------
+1. Calibration boundaries: the calibration window is exactly the set of
+   trading days d (days with bars in the DB) with
+   analysisStart.date() <= d < (analysisStart + calibDays).date(). The
+   grid is simulated on [analysisStart 00:00:00, last calibration trading
+   day 23:59:59]. The first walk-forward OOS day is the first trading day
+   on/after (analysisStart + calibDays).date(), so no walk-forward day is
+   inside the calibration window. Gate-selection mini-OOS windows are
+   clipped at the calibration end boundary, so gate selection never
+   touches real OOS data.
+2. Units: calibDays counts CALENDAR days from analysisStart; iisDays,
+   oosDays and oosStepDays count TRADING DAYS (days with bars in the DB,
+   per PRD FR-4: "days with bars in the DB, not calendar days").
+3. value_spread aggregation: group the calibration grid results by one
+   parameter's value and take the MAX win rate over all combinations of
+   the other two parameters; value_spread = (largest per-value best win
+   rate) - (smallest per-value best win rate). The 2 parameters with the
+   largest spread become the tuned pair for all folds; the 3rd is fixed
+   at its calibration-best value for the whole test.
+4. Spread tie-breaking: parameters rank by value_spread descending with a
+   stable sort, so spread ties keep the canonical parameter order
+   w1, n1, e1.
+5. Calibration-best ranking (selects the fixed parameter's value): a
+   config is "viable" when freq >= 0.5 trades/day AND net > 0; viable
+   configs outrank non-viable ones, then higher win rate, then higher
+   net, then earlier config-grid order (w1 outer / n1 / e1 inner, in
+   config.yaml value order). If no config is viable the same ranking is
+   applied across the whole grid and a WARNING is printed.
+6. Fold IS selection / minIsTrades fallback: per fold, configs with
+   >= minIsTrades IS trades rank by (win rate, net, config-grid order).
+   When NO config reaches minIsTrades the fold falls back to ranking by
+   (IS trade count, win rate, net, config-grid order) - the config
+   closest to meeting the trade-count requirement - and the fold is
+   flagged: `is_fallback` column in S4003_7_walkforward_results.csv, a
+   console WARNING, and a count in the HTML summary.
+7. Zero-trade OOS handling: a window with no trades has win rate 0.0 by
+   definition and contributes 0 trades / 0 wins to the aggregate; the
+   reported OOS win rate is always pooled over trades (total wins /
+   total OOS trades), never an average of per-day win rates. If the
+   whole test produces zero OOS trades the verdict is
+   "MISS (no OOS trades)".
+8. Fold overlap / double-counting: fold OOS windows are oosDays trading
+   days long and fold starts step oosStepDays trading days from the
+   first OOS day, so oosStepDays >= oosDays guarantees disjoint windows.
+   The program validates oosStepDays >= oosDays at startup and raises
+   ValueError otherwise, so no bar or trade is ever double-counted in
+   the aggregate.
+
 Speed optimizations (ported from
 `1 Prelimary Test/S4003_9_randomforest_kimi.py`; output CSV values are
 bit-identical to the pre-optimization version):
@@ -70,7 +119,7 @@ import os
 import sys
 import time
 import warnings
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -254,6 +303,9 @@ def _max_dd_from_eq(eq: pd.Series) -> float:
 
 
 def window_metrics(trades):
+    """Trade-list metrics. Zero-trade window (module docstring rule 7):
+    win rate is 0.0 by definition (0 wins / 0 trades) and the window
+    contributes 0 trades / 0 wins / 0 net to any pooled aggregate."""
     n = len(trades)
     wins = sum(1 for t in trades if t['pnl'] > 0)
     net = float(sum(t['pnl'] for t in trades))
@@ -488,7 +540,14 @@ class S4003WalkForward:
         self.analysis_start = pd.Timestamp(cfg['analysisStart'])
         self.analysis_end = pd.Timestamp(cfg['analysisEnd'])
         self.calib_days = int(cfg.get('calibDays', 28))
-        self.grid_end = self.analysis_start + pd.Timedelta(days=self.calib_days)
+        # calibDays counts CALENDAR days from analysisStart (module
+        # docstring rule 2); the exact trading-day boundaries of the
+        # calibration window (self.grid_days, self.grid_end) are resolved
+        # in _load() once the trading days are known.
+        self.calib_bound = (self.analysis_start
+                            + pd.Timedelta(days=self.calib_days)).normalize()
+        self.grid_end = None   # set by _load(): last calibration trading
+                               # day, 23:59:59
         self.is_days = int(cfg.get('iisDays', 14))
         self.oos_days = int(cfg.get('oosDays', 1))
         self.oos_step_days = int(cfg.get('oosStepDays', 1))
@@ -499,6 +558,22 @@ class S4003WalkForward:
                                           (0.0, 40.0, 45.0, 50.0, 55.0, 60.0)))
         self.gate_min_taken = int(cfg.get('gateMinTaken', 3))
         self.min_is_trades = int(cfg.get('minIsTrades', 5))
+        # Deterministic-fold validation (module docstring rules 1-8).
+        if self.oos_step_days < self.oos_days:
+            # Rule 8: fold OOS windows are oosDays trading days long and
+            # fold starts step oosStepDays trading days; oosStepDays <
+            # oosDays would overlap windows and double-count trades.
+            raise ValueError(
+                f"oosStepDays ({self.oos_step_days}) must be >= oosDays "
+                f"({self.oos_days}); otherwise consecutive fold OOS "
+                f"windows overlap and trades are double-counted")
+        for name, val in (('calibDays', self.calib_days),
+                          ('iisDays', self.is_days),
+                          ('oosDays', self.oos_days),
+                          ('gateSelectDays', self.gate_select_days)):
+            if val < 1:
+                raise ValueError(f"WalkForward Test {name} must be >= 1, "
+                                 f"got {val}")
         self.win_rate_target = float(cfg.get('winRateTarget', 65.0))
         self.lookback_bars = int(cfg.get('lookbackBars', 100))
         self.output_dir = str(cfg['outputFolder'])
@@ -598,7 +673,33 @@ class S4003WalkForward:
                      & (self.sig.index <= self.analysis_end))
         self.analysis_days = np.unique(np.asarray(self.sig.index[in_period].date))
         self.trading_days = len(self.analysis_days)
-        self.grid_days = int(np.sum(self.analysis_days < self.grid_end.date()))
+        # Exact calibration boundaries (module docstring rule 1): the
+        # calibration window is the trading days d with
+        # analysisStart.date() <= d < calib_bound.date(); the grid is
+        # simulated up to the last calibration trading day 23:59:59, and
+        # the first walk-forward OOS day is the first trading day on/after
+        # calib_bound - no walk-forward day is inside the window.
+        self.grid_days = int(np.sum(self.analysis_days
+                                    < self.calib_bound.date()))
+        if self.grid_days < 1:
+            raise RuntimeError(
+                f"calibration window is empty: no trading days in "
+                f"[{self.analysis_start.date()}, {self.calib_bound.date()}) "
+                f"(calibDays={self.calib_days} calendar days from "
+                f"analysisStart)")
+        if self.trading_days <= self.grid_days:
+            raise RuntimeError(
+                f"analysis period has {self.trading_days} trading days, all "
+                f"inside the calibration window ({self.grid_days} days); no "
+                f"trading days left for walk-forward OOS folds")
+        if self.grid_days <= self.gate_select_days:
+            raise RuntimeError(
+                f"calibration window ({self.grid_days} trading days) must "
+                f"be longer than gateSelectDays ({self.gate_select_days}) "
+                f"so every gate mini-OOS day has an in-sample day before it")
+        self.grid_end = pd.Timestamp(
+            self.analysis_days[self.grid_days - 1]).replace(
+                hour=23, minute=59, second=59)
         print(f"Loaded {len(self.df)} bars: {self.df.index[0]} .. {self.df.index[-1]}; "
               f"effective analysis period {self.analysis_days[0]} .. "
               f"{self.df.index[-1].date()} ({self.trading_days} trading days); "
@@ -621,6 +722,11 @@ class S4003WalkForward:
 
     @staticmethod
     def _rank_key(r):
+        """Calibration-best ranking (module docstring rule 5): viable
+        configs (freq >= 0.5 trades/day AND net > 0) outrank non-viable
+        ones; then higher win rate, then higher net. Remaining ties keep
+        config-grid order (sorted() is stable), so the pick is
+        deterministic."""
         viable = (r['freq'] >= 0.5 and r['net'] > 0)
         return (viable, r['win_rate'], r['net'])
 
@@ -628,9 +734,14 @@ class S4003WalkForward:
     def grid_search(self):
         """Calibration-window (w1, n1, e1) grid. stn1/sln1 daily stops are
         never set (both stay disabled). Everything derived here uses only
-        data before the first walk-forward out-of-sample day (no lookahead)."""
+        data before the first walk-forward out-of-sample day (no lookahead).
+
+        value_spread aggregation (module docstring rule 3): group the grid
+        results by one parameter's value and take the MAX win rate over
+        all combinations of the other two parameters; spread = (largest
+        per-value best win rate) - (smallest per-value best win rate)."""
         print(f"\nPhase 1: calibration grid on [{self.analysis_start.date()} .. "
-              f"{self.grid_end.date()}) over (w1, n1, e1), stn1/sln1 unset (daily "
+              f"{self.grid_end.date()}] over (w1, n1, e1), stn1/sln1 unset (daily "
               f"stops disabled), exit cost ${self.exit_cost:.2f}/trade")
         results = []
         for w1 in self.param_grids['w1']:
@@ -641,6 +752,7 @@ class S4003WalkForward:
 
         value_rows = []
         for p in VALUE_PARAMS:
+            # max win rate over every combination of the other two params
             best_by_value = self.phase1_results.groupby(p)['win_rate'].max()
             value_rows.append({
                 'parameter': p,
@@ -648,13 +760,22 @@ class S4003WalkForward:
                     f"{k}={v:.2f}" for k, v in best_by_value.items()),
                 'value_spread': float(best_by_value.max() - best_by_value.min()),
             })
+        # Rule 4 tie-breaking: stable descending sort - spread ties keep
+        # the canonical parameter order (w1, n1, e1 = VALUE_PARAMS order,
+        # the order value_rows was built in).
         value_tbl = pd.DataFrame(value_rows).sort_values(
-            'value_spread', ascending=False).reset_index(drop=True)
+            'value_spread', ascending=False, kind='mergesort'
+        ).reset_index(drop=True)
         self.parameter_values = value_tbl
         self.chosen_params = list(value_tbl['parameter'].head(2))
         self.fixed_params = [p for p in VALUE_PARAMS if p not in self.chosen_params]
 
         best = sorted(results, key=self._rank_key, reverse=True)[0]
+        if not (best['freq'] >= 0.5 and best['net'] > 0):
+            print("  WARNING: no calibration grid config is viable "
+                  "(freq >= 0.5 trades/day and net > 0); calibration-best "
+                  "falls back to max win rate, then net, then grid order "
+                  "(rule 5)")
         self.best_cfg = best
         self.fixed_values = {p: best[p] for p in self.fixed_params}
 
@@ -686,11 +807,18 @@ class S4003WalkForward:
 
     def _is_best_cfg(self, day, p1, p2, grid, fv):
         """IS-best (w1/n1/e1) configuration for an OOS day: full grid walk
-        over the IS window (last iisDays trading days before `day`);
-        selection key is (enough trades, win rate, net).
-        Returns (v1, v2, is_metrics)."""
+        over the IS window (last iisDays trading days before `day`).
+        Returns (v1, v2, is_metrics, is_fallback).
+
+        Deterministic selection (module docstring rule 6): configs with
+        >= minIsTrades IS trades rank by (win rate, net); ties keep
+        config-grid order (strict > keeps the first max). Fallback when NO
+        config reaches minIsTrades: rank by (IS trade count, win rate,
+        net) - the config closest to meeting the trade-count requirement
+        wins - and the fold is flagged is_fallback=True."""
         is_start, is_end = self._is_window(day)
-        best_is, best_pair = None, None
+        best_q = None    # best qualifying config: key (win_rate, net)
+        best_fb = None   # fallback pool: key (trades, win_rate, net)
         for v1, v2 in grid:
             kw = dict(fv)
             kw[p1], kw[p2] = v1, v2
@@ -698,19 +826,28 @@ class S4003WalkForward:
                                               kw['w1'], kw['n1'], kw['e1'],
                                               None, None)
             m = window_metrics(trades)
-            key = (m['trades'] >= self.min_is_trades, m['win_rate'], m['net'])
-            if best_is is None or key > best_is:
-                best_is, best_pair = key, (v1, v2, m)
-        v1, v2, is_m = best_pair
-        return v1, v2, is_m
+            if m['trades'] >= self.min_is_trades:
+                key = (m['win_rate'], m['net'])
+                if best_q is None or key > best_q[0]:
+                    best_q = (key, v1, v2, m)
+            key_fb = (m['trades'], m['win_rate'], m['net'])
+            if best_fb is None or key_fb > best_fb[0]:
+                best_fb = (key_fb, v1, v2, m)
+        if best_q is not None:
+            _, v1, v2, is_m = best_q
+            return v1, v2, is_m, False
+        _, v1, v2, is_m = best_fb
+        return v1, v2, is_m, True
 
     # ------------------------------------------------------------------
     def select_gate(self):
         """Select the OOS-day gate on calibration data only: mini
         walk-forward over the last gateSelectDays trading days of the
-        calibration window. A day is taken when its IS-selected config has
-        IS win rate >= wr_min AND IS net > 0. wr_min = 0.0 is the
-        net>0-only baseline.
+        calibration window; each mini-OOS window is oosDays trading days
+        clipped at the calibration end boundary, so it never touches real
+        OOS data (module docstring rule 1). A day is taken when its
+        IS-selected config has IS win rate >= wr_min AND IS net > 0.
+        wr_min = 0.0 is the net>0-only baseline.
 
         Speed: a day's IS-best config and its OOS-day simulation do not
         depend on the gate candidate wr_min, so they are computed once per
@@ -719,25 +856,34 @@ class S4003WalkForward:
         grid = [(v1, v2) for v1 in self.param_grids[p1]
                 for v2 in self.param_grids[p2]]
         fv = dict(self.fixed_values)
-        calib_days = [d for d in
-                      pd.date_range(self.analysis_start,
-                                    self.grid_end - timedelta(days=1), freq='D')
-                      if d.date() in set(self.analysis_days)]
-        mini_days = calib_days[-self.gate_select_days:]
+        # Mini-OOS days = the last gateSelectDays calibration trading days
+        # (exact boundaries, module docstring rule 1).
+        mini_days = [pd.Timestamp(d) for d in self.analysis_days[
+            self.grid_days - self.gate_select_days:self.grid_days]]
         print(f"\nGate selection on calibration mini-OOS days "
               f"{mini_days[0].date()} .. {mini_days[-1].date()} "
               f"(IS {self.is_days}d, never touches real OOS data)")
         day_results = []
+        n_fallback = 0
         for day in mini_days:
-            v1, v2, is_m = self._is_best_cfg(day, p1, p2, grid, fv)
+            v1, v2, is_m, is_fb = self._is_best_cfg(day, p1, p2, grid, fv)
+            n_fallback += int(is_fb)
             kw = dict(fv)
             kw[p1], kw[p2] = v1, v2
-            day_end = (day + timedelta(days=self.oos_days - 1)).replace(
+            # oosDays trading days from the mini day, clipped at the last
+            # calibration trading day (rule 1).
+            i0 = list(self.analysis_days).index(day.date())
+            i1 = min(i0 + self.oos_days - 1, self.grid_days - 1)
+            day_end = pd.Timestamp(self.analysis_days[i1]).replace(
                 hour=23, minute=59, second=59)
             oos_trades, _ = self._simulate_window(
                 self.sig, day, day_end, kw['w1'], kw['n1'], kw['e1'],
                 None, None)
             day_results.append((is_m, window_metrics(oos_trades)))
+        if n_fallback:
+            print(f"  WARNING: {n_fallback}/{len(mini_days)} mini-OOS days "
+                  f"had no IS config with >= {self.min_is_trades} trades; "
+                  f"used the max-trades fallback (rule 6)")
         rows = []
         for wr_min in self.gate_wr_grid:
             trades_n = wins = 0
@@ -760,8 +906,11 @@ class S4003WalkForward:
         self.gate_table = gate_tbl
         viable = gate_tbl[gate_tbl['taken_days'] >= self.gate_min_taken]
         if len(viable):
+            # stable sort: (win_rate, net, taken_days) ties keep
+            # gateWrGrid order, so the selected gate is deterministic
             pick = viable.sort_values(['win_rate', 'net', 'taken_days'],
-                                      ascending=False).iloc[0]
+                                      ascending=False,
+                                      kind='mergesort').iloc[0]
         else:
             pick = gate_tbl.iloc[0]
             print("  WARNING: no gate met the minimum taken days; "
@@ -779,13 +928,17 @@ class S4003WalkForward:
                 for v2 in self.param_grids[p2]]
         fv = dict(self.fixed_values)
 
-        oos_days = [d for d in pd.date_range(self.grid_end, self.analysis_end,
-                                             freq=f'{self.oos_step_days}D')
-                    if d.date() in set(self.analysis_days)]
+        # Fold OOS days: the first trading day after the calibration
+        # window, then every oosStepDays trading days (module docstring
+        # rules 1, 2 and 8 - exact, deterministic, non-overlapping).
+        fold_idx = list(range(self.grid_days, self.trading_days,
+                              self.oos_step_days))
+        oos_days = [pd.Timestamp(self.analysis_days[i]) for i in fold_idx]
         print(f"\nPhase 2: walk-forward from {oos_days[0].date()} (after the "
               f"calibration window), in-sample {self.is_days} trading days -> "
-              f"out-of-sample {self.oos_days} day(s), {len(grid)} combinations "
-              f"per window, {len(oos_days)} out-of-sample days, gate IS wr >= "
+              f"out-of-sample {self.oos_days} trading day(s), {len(grid)} "
+              f"combinations per window, {len(oos_days)} out-of-sample days, "
+              f"gate IS wr >= "
               f"{self.gate_wr:.0f}% & IS net > 0"
               + ("" if self.end_date_is_oos else
                  "; endDateIsOOS=0: extra final row selects parameters for "
@@ -794,11 +947,17 @@ class S4003WalkForward:
         rows, trades_all, eq_segments = [], [], []
         cum = 0.0
         taken_days = 0
+        fallback_days = 0
         print(f"{'OOS day':>10} | {p1:>6} {p2:>6} | {'IS nTr':>6} {'IS wr%':>7} "
               f"{'IS net':>9} | {'gate':>5} | {'OOS nTr':>7} {'OOS wr%':>7} "
               f"{'OOS pnl':>9} {'OOS Sharpe':>10} {'OOS MaxDD%':>10} {'cum':>9}")
-        for day in oos_days:
-            v1, v2, is_m = self._is_best_cfg(day, p1, p2, grid, fv)
+        for day, i0 in zip(oos_days, fold_idx):
+            v1, v2, is_m, is_fb = self._is_best_cfg(day, p1, p2, grid, fv)
+            if is_fb:
+                fallback_days += 1
+                print(f"  WARNING {day.date()}: no IS config reached "
+                      f"minIsTrades={self.min_is_trades}; selected the "
+                      f"max-trades fallback config (rule 6)")
             gate_pass = (is_m['win_rate'] >= self.gate_wr) and (is_m['net'] > 0)
             is_start, is_end = self._is_window(day)
             o_m = {'trades': 0, 'wins': 0, 'win_rate': 0.0, 'net': 0.0}
@@ -807,7 +966,10 @@ class S4003WalkForward:
                 taken_days += 1
                 kw = dict(fv)
                 kw[p1], kw[p2] = v1, v2
-                day_end = (day + timedelta(days=self.oos_days - 1)).replace(
+                # oosDays trading days from the fold day, clipped at the
+                # last analysis trading day (rules 1 and 8).
+                i1 = min(i0 + self.oos_days - 1, self.trading_days - 1)
+                day_end = pd.Timestamp(self.analysis_days[i1]).replace(
                     hour=23, minute=59, second=59)
                 oos_trades, oos_eq = self._simulate_window(
                     self.sig, day, day_end, kw['w1'], kw['n1'], kw['e1'],
@@ -827,6 +989,7 @@ class S4003WalkForward:
                 'is_start': is_start.date(), 'is_end': is_end.date(),
                 'is_trades': is_m['trades'], 'is_win_rate': is_m['win_rate'],
                 'is_net': is_m['net'], 'taken': gate_pass,
+                'is_fallback': is_fb,
                 'oos_trades': o_m['trades'], 'oos_wins': o_m['wins'],
                 'oos_win_rate': o_m['win_rate'], 'oos_pnl': o_m['net'],
                 'oos_sharpe': day_sharpe, 'oos_maxdd': day_maxdd,
@@ -843,15 +1006,20 @@ class S4003WalkForward:
         self.next_day_params = None
         if not self.end_date_is_oos:
             next_day = self.analysis_end.normalize() + pd.Timedelta(days=1)
-            v1, v2, is_m = self._is_best_cfg(next_day, p1, p2, grid, fv)
+            v1, v2, is_m, is_fb = self._is_best_cfg(next_day, p1, p2, grid, fv)
             is_start, is_end = self._is_window(next_day)
             gate_pass = (is_m['win_rate'] >= self.gate_wr) and (is_m['net'] > 0)
+            if is_fb:
+                print(f"  WARNING (next day): no IS config reached "
+                      f"minIsTrades={self.min_is_trades}; selected the "
+                      f"max-trades fallback config (rule 6)")
             rows.append({
                 'oos_date': '', p1: v1, p2: v2,
                 **{f'fixed_{k}': fv[k] for k in self.fixed_params},
                 'is_start': is_start.date(), 'is_end': is_end.date(),
                 'is_trades': is_m['trades'], 'is_win_rate': is_m['win_rate'],
                 'is_net': is_m['net'], 'taken': gate_pass,
+                'is_fallback': is_fb,
                 'oos_trades': '', 'oos_wins': '', 'oos_win_rate': '',
                 'oos_pnl': '', 'oos_sharpe': '', 'oos_maxdd': '',
                 'oos_cum_pnl': cum,
@@ -860,6 +1028,7 @@ class S4003WalkForward:
                 p1: v1, p2: v2, **fv,
                 'is_start': is_start.date(), 'is_end': is_end.date(),
                 'gate_take': gate_pass,
+                'is_fallback': is_fb,
             }
             print(f"{'(next)':>10} | {str(v1):>6} {str(v2):>6} | "
                   f"{is_m['trades']:>6} {is_m['win_rate']:>7.2f} {is_m['net']:>9.2f} | "
@@ -870,6 +1039,7 @@ class S4003WalkForward:
         self.wf_results = pd.DataFrame(rows)
         self.wf_trades = pd.DataFrame(trades_all)
         self.taken_days = taken_days
+        self.is_fallback_days = fallback_days
         self.oos_equity = (pd.concat(eq_segments) if eq_segments
                            else pd.Series(dtype=float))
         return self.wf_results
@@ -911,6 +1081,10 @@ class S4003WalkForward:
         wins = int((self.wf_trades['pnl'] > 0).sum()) if n else 0
         wr = wins / n * 100.0 if n else 0.0
         net = float(self.wf_trades['pnl'].sum()) if n else 0.0
+        # Rule 7: the win rate is pooled over OOS trades; zero OOS trades
+        # in the whole test -> MISS (no OOS trades).
+        verdict = ('MISS (no OOS trades)' if n == 0 else
+                   'PASS' if wr >= self.win_rate_target else 'MISS')
         overall_sharpe = _sharpe_from_eq(self.oos_equity)
         overall_maxdd = _max_dd_from_eq(self.oos_equity)
         p1, p2 = self.chosen_params
@@ -982,8 +1156,9 @@ and IS net &gt; 0; skipped days produce no trades.</p>
 <tr><th>Chosen walk-forward parameters</th><td>{p1}, {p2}</td></tr>
 <tr><th>Fixed at backtest best</th><td>{fixed_txt}</td></tr>
 <tr><th>OOS days taken / gated out</th><td>{self.taken_days} / {gated_out}</td></tr>
+<tr><th>IS fallback days (no IS config met minIsTrades={self.min_is_trades})</th><td>{self.is_fallback_days}</td></tr>
 <tr><th>Out-of-sample trades</th><td>{n} ({n / max(self.trading_days, 1):.2f}/day over all OOS days)</td></tr>
-<tr><th>Out-of-sample win rate</th><td>{wr:.2f}% (target &gt;= {self.win_rate_target:.0f}% -> {'PASS' if wr >= self.win_rate_target else 'MISS'})</td></tr>
+<tr><th>Out-of-sample win rate</th><td>{wr:.2f}% (target &gt;= {self.win_rate_target:.0f}% -> {verdict})</td></tr>
 <tr><th>Out-of-sample net profit</th><td>{net:,.2f}</td></tr>
 <tr><th>Out-of-sample Sharpe ratio</th><td>{overall_sharpe:.2f} (rf 3% annualized)</td></tr>
 <tr><th>Out-of-sample max system drawdown</th><td>{overall_maxdd:.2f}%</td></tr>
@@ -1014,9 +1189,10 @@ OOS activity; cum pnl is unchanged.</p>
 
         print('\n' + '=' * 60)
         print(f"OUT-OF-SAMPLE AGGREGATE: {n} trades on {self.taken_days} taken "
-              f"days ({gated_out} gated out), win rate {wr:.2f}% "
+              f"days ({gated_out} gated out, {self.is_fallback_days} IS "
+              f"fallback), win rate {wr:.2f}% "
               f"(target >= {self.win_rate_target:.0f}% -> "
-              f"{'PASS' if wr >= self.win_rate_target else 'MISS'}), "
+              f"{verdict}), "
               f"net {net:,.2f}, freq {n / max(self.trading_days, 1):.2f}/day, "
               f"Sharpe {overall_sharpe:.2f}, max DD {overall_maxdd:.2f}%")
         print('=' * 60)

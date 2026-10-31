@@ -56,7 +56,8 @@ Pipeline (DailyStopEnhancer.run):
    full re-simulation with daily stops, purged walk-forward RF probabilities,
    veto of signals below the thresholds, re-simulation of the gated signal
    set (the "RF enhanced" strategy), and training of the final
-   RandomForestClassifier on ALL samples (saved for live use).
+   RandomForestClassifier on ALL samples (research output only - not used
+   by live; PRD FR-3/FR-6: the RF gate is backtest-only research).
 
 9. Write outputs + print summary (reference vs best-base vs RF-enhanced).
 
@@ -65,7 +66,8 @@ OUTPUTS (config "Backtest Test".outputFolder)
                                                target report, model metadata
   S4003_4_randomforest_model.pkl               final RF + feature names +
                                                thresholds + best params
-                                               (this is Live Trade.modelFile)
+                                               (research artifact only;
+                                               Live Trade.modelFile was removed)
   S4003_4_randomforest_feature_importance.csv  RF feature importance
   S4003_4_<timestamp>.html                     enhanced backtest stats + equity chart
   S4003_4_<timestamp>.csv                      enhanced trade list
