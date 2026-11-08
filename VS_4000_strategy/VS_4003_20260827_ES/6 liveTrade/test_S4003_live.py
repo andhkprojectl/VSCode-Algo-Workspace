@@ -741,3 +741,198 @@ def test_friday_flatten_cancels_pending_parents_with_open_position(tmp_path):
     assert act["event"] == "SELL (friday_flatten)" and act["pos_after"] == 0
     assert ib.cancelled == [201]
     assert stub.calls == []
+
+
+# ---------------------------------------------------------------------------
+# G. FR-6 IB startup/reconnect retry policy (no real IB, DB, sleeps or orders)
+# ---------------------------------------------------------------------------
+class EventStub:
+    def __init__(self):
+        self.handlers = []
+
+    def __iadd__(self, handler):
+        self.handlers.append(handler)
+        return self
+
+    def __isub__(self, handler):
+        if handler in self.handlers:
+            self.handlers.remove(handler)
+        return self
+
+    def emit(self, *args):
+        for handler in list(self.handlers):
+            handler(*args)
+
+
+class StreamBarsStub(list):
+    def __init__(self, req_id, bars=()):
+        super().__init__(bars)
+        self.reqId = req_id
+        self.updateEvent = EventStub()
+
+
+class ConnectionIBStub:
+    def __init__(self, connect_results, bar_batches):
+        self.connect_results = list(connect_results)
+        self.bar_batches = list(bar_batches)
+        self.connect_calls = 0
+        self.req_calls = 0
+        self.connected = False
+        self.disconnectedEvent = EventStub()
+        self.errorEvent = EventStub()
+        self.execDetailsEvent = EventStub()
+
+    def connect(self, host, port, clientId):
+        self.connect_calls += 1
+        result = self.connect_results.pop(0) if self.connect_results else True
+        if isinstance(result, Exception):
+            self.connected = False
+            raise result
+        self.connected = bool(result)
+        if not self.connected:
+            raise ConnectionError("stub connection refused")
+
+    def disconnect(self):
+        was_connected = self.connected
+        self.connected = False
+        if was_connected:
+            self.disconnectedEvent.emit()
+
+    def isConnected(self):
+        return self.connected
+
+    def reqHistoricalData(self, *args, **kwargs):
+        self.req_calls += 1
+        return self.bar_batches[min(self.req_calls - 1, len(self.bar_batches) - 1)]
+
+
+def stream_bars(req_id, start, n=3):
+    bars = [SimpleNamespace(
+        date=dt, open=100.0, high=100.5, low=99.5, close=100.0, volume=10.0)
+        for dt in pd.date_range(start, periods=n, freq="min")]
+    return StreamBarsStub(req_id, bars)
+
+
+def retry_trader(tmp_path, ib, sleeps):
+    trader = S4003LiveTrade(
+        make_config(tmp_path, live_trade=False), do_trade_fn=TradeStub(),
+        ib_factory=lambda: ib, sleep_fn=sleeps.append)
+    trader.bars_df = flat_df(n=1, start="2025-08-01 08:59")
+    trader.build_contract = lambda ib: SimpleNamespace(localSymbol="ESZ6")
+    trader.log_contract_identity = lambda: None
+    backfill_calls = []
+    trader.backfill_gap_from_ib = lambda: backfill_calls.append(1) or 0
+    return trader, backfill_calls
+
+
+def test_startup_ib_retry_succeeds_on_sixth_attempt(tmp_path):
+    sleeps = []
+    failures = [ConnectionError("IB unavailable") for _ in range(5)]
+    ib = ConnectionIBStub(
+        failures + [True], [stream_bars(1, "2025-08-01 09:00")])
+    trader, _ = retry_trader(tmp_path, ib, sleeps)
+
+    trader.start_stream()
+
+    assert ib.connect_calls == 6
+    assert sleeps == [5, 5, 60, 60, 60]
+    assert ib.req_calls == 1
+    assert trader.live_bars.reqId == 1
+    assert trader.is_ib_connected()
+    log = (tmp_path / SIGNAL_LOG_NAME).read_text()
+    assert "attempt 6/6 failed" not in log
+    assert "startup connection/stream succeeded on attempt 6/6" in log
+
+
+def test_startup_ib_stops_after_six_failed_attempts(tmp_path):
+    sleeps = []
+    ib = ConnectionIBStub(
+        [ConnectionError("IB unavailable") for _ in range(6)], [])
+    trader, _ = retry_trader(tmp_path, ib, sleeps)
+    trader.position = 1
+
+    with pytest.raises(ConnectionError, match="after 6 attempts"):
+        trader.start_stream()
+
+    assert ib.connect_calls == 6
+    assert sleeps == [5, 5, 60, 60, 60]
+    assert ib.req_calls == 0
+    log = (tmp_path / SIGNAL_LOG_NAME).read_text()
+    assert "attempt 6/6 failed" in log
+    assert "stopping program" in log
+    assert "flatten manually" in log
+
+
+def test_empty_keep_up_to_date_subscription_consumes_retry_attempt(tmp_path):
+    sleeps = []
+    ib = ConnectionIBStub(
+        [True, True],
+        [StreamBarsStub(1), stream_bars(2, "2025-08-01 09:00")])
+    trader, _ = retry_trader(tmp_path, ib, sleeps)
+
+    trader.start_stream()
+
+    assert ib.connect_calls == 2
+    assert ib.req_calls == 2
+    assert sleeps == [5]
+    assert trader.live_bars.reqId == 2
+
+
+def test_mid_session_disconnect_reconnects_without_gap_backfill(tmp_path):
+    sleeps = []
+    initial_bars = stream_bars(1, "2025-08-01 09:00")
+    resumed_bars = stream_bars(2, "2025-08-01 09:05")
+    ib = ConnectionIBStub([True, True], [initial_bars, resumed_bars])
+    trader, backfill_calls = retry_trader(tmp_path, ib, sleeps)
+    trader.maybe_reload_config = lambda: None
+    trader.start_stream()
+    original_trade_start = trader.trade_start_ts
+    original_open_trade = {"type": "Long", "entry_dt": pd.Timestamp("2025-08-01 09:01")}
+    trader.open_trade = original_open_trade
+    trader.position = 1
+
+    ib.connected = False
+    ib.disconnectedEvent.emit()
+    assert trader._ib_recovery_required
+    trader.recover_connection()
+
+    assert ib.connect_calls == 2
+    assert ib.req_calls == 2
+    assert sleeps == []
+    assert backfill_calls == [1]
+    assert initial_bars.updateEvent.handlers == []
+    assert len(resumed_bars.updateEvent.handlers) == 1
+    assert trader.open_trade is original_open_trade
+    assert trader.position == 1
+    assert trader.trade_start_ts == original_trade_start
+    assert pd.Timestamp("2025-08-01 09:05") not in trader.bars_df.index
+    assert pd.Timestamp("2025-08-01 09:06") not in trader.bars_df.index
+    assert pd.Timestamp("2025-08-01 09:07") in trader.bars_df.index
+
+    resumed_bars.updateEvent.emit(resumed_bars, False)
+    assert pd.Timestamp("2025-08-01 09:05") not in trader.bars_df.index
+    assert pd.Timestamp("2025-08-01 09:06") not in trader.bars_df.index
+    log = (tmp_path / SIGNAL_LOG_NAME).read_text()
+    assert "outageStart=" in log and "outageEnd=" in log
+    assert "no gap backfill performed" in log
+
+
+def test_keep_up_to_date_drop_triggers_reconnect_while_socket_is_connected(tmp_path):
+    sleeps = []
+    ib = ConnectionIBStub(
+        [True, True],
+        [stream_bars(11, "2025-08-01 09:00"),
+         stream_bars(12, "2025-08-01 09:05")])
+    trader, backfill_calls = retry_trader(tmp_path, ib, sleeps)
+    trader.start_stream()
+
+    ib.errorEvent.emit(trader.live_bars.reqId, 162, "subscription cancelled", None)
+    assert ib.isConnected()
+    assert trader._ib_recovery_required
+    trader.recover_connection("keepUpToDate stream cancellation test")
+
+    assert ib.connect_calls == 2
+    assert ib.req_calls == 2
+    assert trader.live_bars.reqId == 12
+    assert backfill_calls == [1]
+    assert not trader._ib_recovery_required

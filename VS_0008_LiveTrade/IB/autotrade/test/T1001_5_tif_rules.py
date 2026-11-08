@@ -5,7 +5,7 @@ Paper-IB verification of the FR-6 per-leg time-in-force rules in doTrade0.
 
 Places ONE ES bracket order on the paper account (port 4002), reads back the
 order fields, asserts:
-  - entry parent: tif == "GTD" and goodTillDate ~= submit + orderTimeoutSec
+  - entry parent: tif == "GTD" and UTC goodTillDate ~= placement + orderTimeoutSec
   - bracket children: tif == "GTC"
   - plain exit (if a position was filled and is then closed): tif == "Day"
 Then CANCELS all pending orders for the symbol and closes any position that
@@ -16,9 +16,8 @@ Safety: paper account only. Never run on live (4001/7496).
 
 import math
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timezone
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 _HERE = Path(__file__).resolve().parent
 _AUTOTRADE_DIR = _HERE.parents[2]          # VS_0008_liveTrade (ibAutotrade.py)
@@ -28,7 +27,6 @@ if str(_AUTOTRADE_DIR) not in sys.path:
 from ib_insync import Future  # noqa: E402
 from ibAutotrade import AutoTrade, doTrade0  # noqa: E402
 
-ET = ZoneInfo("America/New_York")
 TIMEOUT = 300
 
 
@@ -80,8 +78,9 @@ def main():
         if p["tif"] != "GTD":
             failures.append(f"parent tif is {p['tif']}, expected GTD")
         try:
-            expiry = datetime.strptime(p["goodTillDate"], "%Y%m%d %H:%M:%S")
-            delta = (expiry - datetime.now(ET).replace(tzinfo=None)).total_seconds()
+            expiry = datetime.strptime(
+                p["goodTillDate"], "%Y%m%d-%H:%M:%S").replace(tzinfo=timezone.utc)
+            delta = (expiry - datetime.now(timezone.utc)).total_seconds()
             if not (0 <= delta <= TIMEOUT + 120):
                 failures.append(f"goodTillDate delta {delta:.0f}s outside 0..{TIMEOUT + 120}s")
         except Exception as e:

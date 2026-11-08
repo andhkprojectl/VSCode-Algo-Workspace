@@ -290,12 +290,12 @@ file S4003_walkforward.py, but no need to do walkforward test, simply use fix w1
 - if configuration config.yaml, isDebug set to true, whenever call back function is triggered and new bar, write to debug file: date time, OHLCV, buy/short/sell/cover signal detail, order information, e.g. parameter pass to function `doTrade0`
 - when call doTrade0, use market order or not depends on configuration parameter isMktOrder
 - if place order and connect IB failure, follow existing behaviour in function `doTrade0`
-- If IB connection fails (startup or mid-session, including the `keepUpToDate` stream dropping): retry connect 3 times, sleeping 5 seconds between attempts.
-- **On successful reconnect mid-session:** re-subscribe `reqHistoricalData(..., keepUpToDate=True)` and resume. **No gap backfill is performed** (decision). Accepted consequence: bars missed during the outage are holes in the engine's in-memory view, so signals evaluated after reconnect may differ from backtest until the hole ages out of the `lookbackBars` window. Write a warning to the signal log with the outage start/end so later signal can be traced to the hole. The data-completeness SOP's "after any IB outage" step is a separate OFFLINE DB-repair procedure run afterwards (before the next walk-forward or next live start); it does NOT change this no-backfill-on-reconnect decision — mid-session, resume with holes as above, and only at startup does the SOP's "holes remain" rule block live trading.
-- **After 3 failed retries:** stop program. If a position is open at that moment: the broker-side stop-loss/profit-take brackets keep working (they rest at IB), but the n-bar force exit and the Friday flatten die with the process. Operator SOP: flatten the position manually in TWS/Gateway, then restart the program (startup rule: existing position/pending order → log and stop, design rule 10, so the manual flatten is required before restart).
+- **IB connection/stream retry policy (startup and mid-session, including the `keepUpToDate` stream dropping):** use **6 total connection attempts per outage** (not an initial attempt plus 6 retries). Attempts 1-3 use 5-second waits between attempts; after attempt 3, wait 1 minute before attempt 4; attempts 4-6 use 1-minute waits. The exact waits between attempts are **5, 5, 60, 60, 60 seconds**. A failed `keepUpToDate` subscription or re-subscription counts as a failed attempt. If attempt 6 still fails, stop the program immediately, with no further wait or retry.
+- **On successful reconnect mid-session:** re-subscribe `reqHistoricalData(..., keepUpToDate=True)` and resume. **No gap backfill is performed** (decision): on re-subscription, historical bars earlier than the latest streamed bar are not merged into the in-memory DataFrame, so the subscription's historical seed cannot silently fill the outage. Accepted consequence: bars missed during the outage are holes in the engine's in-memory view, so signals evaluated after reconnect may differ from backtest until the hole ages out of the `lookbackBars` window. Write a warning to the signal log with the outage start/end so later signal can be traced to the hole. The data-completeness SOP's "after any IB outage" step is a separate OFFLINE DB-repair procedure run afterwards (before the next walk-forward or next live start); it does NOT change this no-backfill-on-reconnect decision — mid-session, resume with holes as above, and only at startup does the SOP's "holes remain" rule block live trading.
+- **After 6 failed attempts:** stop program. If a position is open at that moment: the broker-side stop-loss/profit-take brackets keep working (they rest at IB), but the n-bar force exit and the Friday flatten die with the process. Operator SOP: flatten the position manually in TWS/Gateway, then restart the program (startup rule: existing position/pending order → log and stop, design rule 10, so the manual flatten is required before restart).
 - before place order, if there is pending order (pending as unfilled entry parent), stop open a new position. Pending order means order placed to IB but not filled yet
 - Order time-in-force (unconditional — not affected by `isIntraDay`, which is reserved and always true):
-    - **Entry parent order**: GTD, expiry = submit time + `orderTimeoutSec`. If it expires unfilled, IB cancels the whole bracket (children never activate) — program does not handle this beyond logging.
+    - **Entry parent order**: GTD, expiry = actual parent placement time + `orderTimeoutSec`. `doTrade0` calculates a fresh expiry immediately before each BUY, SHORT or reversal `_place_bracket` call, using the current UTC time, and serializes `goodTillDate` in IB's UTC format `yyyyMMdd-HH:mm:ss`. It must NOT send a timezone-less US/Eastern wall-clock string, which can make IB expire the order immediately. If the parent expires unfilled, IB cancels the whole bracket (children never activate) — program does not handle this beyond logging.
     - **Bracket stop-loss / profit-take children**: **GTC**, always. They must stay working across overnight sessions until they fill, are cancelled by a reversal/flatten, or the Friday flatten closes the position. (Rationale: positions are held overnight Mon–Thu; Day-TIF children would expire at the 17:00 ET break and leave the position unprotected.)
     - **Friday flatten order**: Day order (it lives only minutes before `cmeCloseTime`). At flatten time, also cancel every unfilled entry parent (and its bracket children), regardless of whether a position is open — a pending parent must never fill after the flatten window starts.
     - Week-open gate: no order placement before Monday `cmeOpenTime` (ET). Bars arriving before it (Sunday Globex session) are still appended to the rolling DataFrame and used for indicator warm-up, but signals do not dispatch orders. The week ends Friday `cmeCloseTime`; between Friday close and Monday open the program idles (stream keeps running, no orders).
@@ -306,14 +306,15 @@ file S4003_walkforward.py, but no need to do walkforward test, simply use fix w1
         - New optional parameter `orderTimeoutSec` (seconds, from the Live Trade
           config), forwarded by S4003_live.py on every doTrade0 call.
         - Per-leg time-in-force mapping: entry parent (including the entry leg
-          of a reversal) = GTD with goodTillDate = submit time + orderTimeoutSec;
-          bracket stop-loss/profit-take children = GTC always; Friday-flatten
-          order and reversal exit legs = Day.
+          of a reversal) = GTD with goodTillDate = parent placement time +
+          orderTimeoutSec, calculated per parent in UTC `yyyyMMdd-HH:mm:ss`
+          immediately before bracket placement; bracket stop-loss/profit-take
+          children = GTC always; Friday-flatten order and reversal exit legs = Day.
         - `isIntraDay` is reserved and ignored (always true per FR-7); it must
           never downgrade bracket children to Day.
         - Verification: re-run and extend the T1001_x order tests to cover the
-          GTD parent, the GTC children and the Day flatten leg before any live
-          use, and update ibAutotrade.md to match the new mapping.
+          UTC GTD parent expiry, the GTC children and the Day flatten leg before
+          any live use, and update ibAutotrade.md to match the new mapping.
 - if place buy / short/ sell / cover order to IB and is rejected, rejected means IB api immediate return failure. Do not retry place order again, just treat as failure. log rejection reason to debug log and write to signal log file. if buy / short reject, program later do not palce sell /cover order
 - client ID, IP address and port set in config file
 
@@ -375,8 +376,8 @@ file S4003_walkforward.py, but no need to do walkforward test, simply use fix w1
         - symbolType: 1 = future, 2 = stock (doTrade0 parameter)
         - isMktOrder: market orders instead of limit orders
         - maxNumTickSize4BuyShortSlippage, maxNumTickSize4StpLmtOrderSlippage: doTrade0 slippage caps
-        - isIntraDay: reserved, always true — entry parent GTD (submit + orderTimeoutSec), bracket children GTC always, Friday-flatten order Day (see FR-6 TIF rules); false is not supported
-        - orderTimeoutSec: entry parent GTD timeout in seconds, forwarded to doTrade0 (see FR-6 TIF rules and the required doTrade0 interface change)
+        - isIntraDay: reserved, always true — entry parent GTD (parent placement + orderTimeoutSec, UTC `yyyyMMdd-HH:mm:ss`), bracket children GTC always, Friday-flatten order Day (see FR-6 TIF rules); false is not supported
+        - orderTimeoutSec: entry parent GTD lifetime in seconds after parent placement, forwarded to doTrade0 and converted to a fresh UTC goodTillDate immediately before each bracket placement (see FR-6 TIF rules and the required doTrade0 interface change)
         - cmeOpenTime: Monday session open, America/New_York (week-open gate: no orders before it)
         - cmeCloseTime: Friday session close, America/New_York (drives the Friday flatten)
         - isDebug: write per-new-bar details to outputFolder/trade_debug.log

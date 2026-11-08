@@ -9,10 +9,10 @@
 # Parameters follow ibMarketData.getAllTypesTicketDataWithTimeFromIB(...)
 # plus the output table (PRD.md FR-1).
 Ingest:
-  # port: 4002                  # IB Gateway paper; 7497 = TWS paper, 4001/7496 = live
-  port: 7497                  # IB Gateway paper; 7497 = TWS paper, 4001/7496 = live
+  port: 4002                  # IB Gateway paper; 7497 = TWS paper, 4001/7496 = live
+  # port: 7497                  # IB Gateway paper; 7497 = TWS paper, 4001/7496 = live
   symbolName: ES              # S&P e-mini future continuous contract
-  startDate: "20261012"       # YYYYMMDD
+  startDate: "20261030"       # YYYYMMDD
   startTime: "0000"           # HHMM
   endDate: "20261130"         # YYYYMMDD
   endTime: "2359"             # HHMM

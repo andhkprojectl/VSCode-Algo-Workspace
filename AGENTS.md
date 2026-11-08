@@ -131,8 +131,8 @@ VSCode Algo Workspace/
 │   │   │   ├── S4003_lookAhead.py            # look-ahead bias test, verdict CLEAN (TASKS.md T3.1)
 │   │   │   └── S4003_monteCarlo.py           # Monte Carlo over trade P&L, percentile html (TASKS.md T3.2)
 │   │   ├── 6 liveTrade
-│   │   │   ├── S4003_live.py                 # live loop: 6-month MariaDB init + IB gap backfill; keepUpToDate bars -> fixed-parameter _simulate_fast -> market doTrade0 on the same IB connection; 8-min bar flush, trade_debug.log via isDebug, actual fills -> tradeExecution; 15-min config reload (w1/n1/gateTake/isDebug) + week-open gate + Friday flatten (TASKS.md T4.1)
-│   │   │   ├── test_S4003_live.py            # offline tests: market order mapping, OBSERVE gate, debug logs, DB replay, gap backfill, DB flush, execution-event persistence, config reload, session gates (week-open, Friday flatten)
+│   │   │   ├── S4003_live.py                 # live loop: 6-month MariaDB init + IB gap backfill; keepUpToDate bars -> fixed-parameter _simulate_fast -> market doTrade0 on the same IB connection; 8-min bar flush, trade_debug.log via isDebug, actual fills -> tradeExecution; 15-min config reload (w1/n1/gateTake/isDebug) + week-open gate + Friday flatten; six-attempt IB startup/reconnect policy (5/5/60/60/60-second waits), stream re-subscription without reconnect gap backfill (TASKS.md T4.1/T4.4)
+│   │   │   ├── test_S4003_live.py            # offline tests: market order mapping, OBSERVE gate, debug logs, DB replay, gap backfill, DB flush, execution-event persistence, config reload, session gates, IB startup/reconnect retries and stream recovery
 │   │   │   └── L4003_1_randomForest_glm.txt  # SUPERSEDED tombstone: RF gate is backtest-only research (PRD FR-3/FR-6); live loads no RF model
 │   │   └── config.yaml                       # local strategy configuration (TASKS.md T0.1)
 │   └── VS_4004_20260204_NVDA           # NVDA intraday strategy family

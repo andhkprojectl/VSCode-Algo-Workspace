@@ -369,12 +369,14 @@ Order parameters passed to doTrade0:
 - isIntraDay
   Current: true. Default: true.
   Reserved and ignored by doTrade0 (FR-6): entry parent is always GTD with
-  goodTillDate = submit + orderTimeoutSec, bracket children are always GTC,
-  and plain sell/cover exits are Day.
+  goodTillDate = parent placement + orderTimeoutSec, freshly calculated per
+  parent in IB UTC format yyyyMMdd-HH:mm:ss immediately before bracket placement.
+  Bracket children are always GTC, and plain sell/cover exits are Day.
 
 - orderTimeoutSec
   Current: 300. Default: 300.
-  Entry parent GTD timeout in seconds, forwarded to doTrade0 on every call.
+  Entry parent GTD lifetime in seconds after parent placement, forwarded to
+  doTrade0 on every call and converted to a fresh UTC goodTillDate.
 
 - cmeOpenTime
   Current: "09:30". Default: "09:30".

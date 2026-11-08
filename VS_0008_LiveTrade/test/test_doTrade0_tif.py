@@ -2,16 +2,16 @@
 test_doTrade0_tif.py
 ====================
 Offline tests for the FR-6 per-leg time-in-force rules in doTrade0:
-entry parent (incl. reversal entry leg) GTD with goodTillDate = submit time
-+ orderTimeoutSec, bracket stop/profit children always GTC, plain sell/cover
-exits Day. AutoTrade/IB are stubbed - no IB connection, no real orders.
+entry parent (incl. reversal entry leg) GTD with goodTillDate = parent placement
+time + orderTimeoutSec in IB's UTC format, bracket stop/profit children always
+GTC, plain sell/cover exits Day. AutoTrade/IB are stubbed - no IB connection,
+no real orders.
 """
 
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -20,7 +20,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # VS_0008_liveTrad
 from ibAutotrade import doTrade0  # noqa: E402
 
 PRICE = 6000.0
-ET = ZoneInfo("America/New_York")
 
 
 class FakeIB:
@@ -89,9 +88,9 @@ def call(at, timeout=300, **flags):
 
 
 def expiry_seconds(parent):
-    expiry = datetime.strptime(parent.goodTillDate, "%Y%m%d %H:%M:%S")
-    now = datetime.now(ET).replace(tzinfo=None)
-    return (expiry - now).total_seconds()
+    expiry = datetime.strptime(
+        parent.goodTillDate, "%Y%m%d-%H:%M:%S").replace(tzinfo=timezone.utc)
+    return (expiry - datetime.now(timezone.utc)).total_seconds()
 
 
 def test_buy_entry_parent_gtd_children_gtc():
@@ -101,7 +100,7 @@ def test_buy_entry_parent_gtd_children_gtc():
     assert parent.action == "BUY"
     assert parent.tif == "GTD"
     assert stop_child.tif == "GTC" and profit_child.tif == "GTC"
-    assert expiry_seconds(parent) == pytest.approx(300, abs=60)
+    assert expiry_seconds(parent) == pytest.approx(300, abs=5)
 
 
 def test_short_entry_parent_gtd_children_gtc():
@@ -111,6 +110,16 @@ def test_short_entry_parent_gtd_children_gtc():
     assert parent.action == "SELL"
     assert parent.tif == "GTD"
     assert stop_child.tif == "GTC" and profit_child.tif == "GTC"
+
+
+def test_short_gtd_expiry_uses_utc_and_parent_placement_time():
+    at = FakeAutoTrade(position=0)
+    before = datetime.now(timezone.utc).replace(microsecond=0)
+    assert call(at, short=1) == 1
+    after = datetime.now(timezone.utc)
+    expiry = datetime.strptime(
+        at.ib.orders[0].goodTillDate, "%Y%m%d-%H:%M:%S").replace(tzinfo=timezone.utc)
+    assert before + timedelta(seconds=300) <= expiry <= after + timedelta(seconds=300)
 
 
 def test_reversal_parent_gtd_children_gtc():
@@ -125,7 +134,7 @@ def test_reversal_parent_gtd_children_gtc():
 def test_timeout_seconds_drives_good_till_date():
     at = FakeAutoTrade(position=0)
     assert call(at, timeout=600, buy=1) == 1
-    assert expiry_seconds(at.ib.orders[0]) == pytest.approx(600, abs=60)
+    assert expiry_seconds(at.ib.orders[0]) == pytest.approx(600, abs=5)
 
 
 def test_plain_sell_exit_is_day():

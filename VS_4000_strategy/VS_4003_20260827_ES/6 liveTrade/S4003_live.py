@@ -9,6 +9,9 @@ Live trade for VS_4003_20260827_ES (TASKS.md T4.1, PRD.md FR-6).
 - Connects to IB TWS/Gateway and subscribes with
   reqHistoricalData(barSizeSetting='1 min', keepUpToDate=True). Each new-bar
   callback updates the rolling DataFrame and evaluates the strategy.
+- Startup and mid-session IB/stream failures use six total attempts with
+  5, 5, 60, 60, 60-second waits between attempts. The sixth failure stops
+  the program; a successful reconnect re-subscribes without gap backfill.
 - Signal evaluation reuses strategyS4003._prepare and _simulate_fast from
   S4003_walkforward.py with fixed Live Trade w1/n1/e1 values. No code is
   imported from `1 Prelimary Test`.
@@ -66,6 +69,7 @@ Import-safe: no IB/DB connection and no config access at import time.
 import json
 import os
 import sys
+import time as time_module
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -156,10 +160,13 @@ class S4003LiveTrade:
     """
 
     MIN_BARS = 150  # warm-up guard: percentile(100) + vwap50 need history
+    IB_CONNECT_MAX_ATTEMPTS = 6
+    IB_RETRY_DELAYS_SEC = (5, 5, 60, 60, 60)
 
     def __init__(self, config=None, do_trade_fn=None, prepare_fn=None,
                  fetch_history_fn=None, save_df_fn=None,
-                 ensure_execution_table_fn=None, save_execution_fn=None):
+                 ensure_execution_table_fn=None, save_execution_fn=None,
+                 ib_factory=None, sleep_fn=None):
         _load_db_env()
         self.config = loadLiveTradeConfig() if config is None else (config or {})
         cfg = self.config
@@ -238,6 +245,8 @@ class S4003LiveTrade:
             if ensure_execution_table_fn is None else ensure_execution_table_fn)
         self.save_execution_fn = (mariaDb.saveTradeExecution
                                   if save_execution_fn is None else save_execution_fn)
+        self._ib_factory = ib_factory
+        self._sleep_fn = time_module.sleep if sleep_fn is None else sleep_fn
 
         self.bars_df = pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
         self.position = 0            # +1 long, -1 short, 0 flat (strategy-side view)
@@ -254,6 +263,10 @@ class S4003LiveTrade:
         self.ib = None
         self.contract = None
         self.live_bars = None
+        self._ib_recovery_required = False
+        self._outage_started_at = None
+        self._stream_min_bar_ts = None
+        self._stopping = False
         # FR-6 config reload state (15 wall-clock minutes)
         self._startup_cfg = dict(cfg)
         self._reload_warned_keys = set()
@@ -495,20 +508,120 @@ class S4003LiveTrade:
     # ------------------------------------------------------------------
     # IB streaming: reqHistoricalData(keepUpToDate=True) + bar-change callback
     # ------------------------------------------------------------------
-    def start_stream(self):
-        from ib_insync import IB
-        if self.bars_df.empty:
-            self.load_initial_history()
-        self.ib = IB()
-        self.ib.connect(self.trade_host, self.trade_port, clientId=self.client_id)
+    def _ensure_ib(self):
+        if self.ib is not None:
+            return
+        if self._ib_factory is None:
+            from ib_insync import IB
+            self.ib = IB()
+        else:
+            self.ib = self._ib_factory()
+        self.ib.disconnectedEvent += self.on_ib_disconnected
+        self.ib.errorEvent += self.on_ib_error
+        if self.live_trade:
+            self.ib.execDetailsEvent += self.on_exec_details
+
+    def is_ib_connected(self):
+        if self.ib is None:
+            return False
+        try:
+            return bool(self.ib.isConnected())
+        except Exception:
+            return False
+
+    def _mark_ib_outage(self, reason):
+        if self._stopping:
+            return
+        self._ib_recovery_required = True
+        if self._outage_started_at is not None:
+            return
+        self._outage_started_at = datetime.now(ET)
+        message = (f"IB connection/stream outage detected; reason=[{reason}] "
+                   f"outageStart=[{self._outage_started_at}]")
+        self.write_signal_log(f"WARNING: {message}")
+        self.write_debug_log(message)
+
+    def on_ib_disconnected(self):
+        self._mark_ib_outage("IB disconnectedEvent")
+
+    def on_ib_error(self, req_id, error_code, error_string, contract=None):
+        if error_code in (502, 504, 1100, 1101):
+            self._mark_ib_outage(f"IB error {error_code}: {error_string}")
+            return
+        stream_req_id = getattr(self.live_bars, "reqId", None)
+        if error_code == 162 and stream_req_id is not None and req_id == stream_req_id:
+            self._mark_ib_outage(
+                f"keepUpToDate stream dropped (IB error {error_code}): {error_string}")
+
+    def _connect_with_retry(self, reconnect=False):
+        last_error = None
+        for attempt in range(1, self.IB_CONNECT_MAX_ATTEMPTS + 1):
+            try:
+                self._ensure_ib()
+                try:
+                    self.ib.disconnect()
+                except Exception:
+                    pass
+                self.ib.connect(
+                    self.trade_host, self.trade_port, clientId=self.client_id)
+                if not self.is_ib_connected():
+                    raise ConnectionError("IB connect returned without an active connection")
+                self._restore_connected_stream(reconnect=reconnect)
+                self._ib_recovery_required = False
+                if reconnect:
+                    outage_end = datetime.now(ET)
+                    outage_start = self._outage_started_at or outage_end
+                    message = (
+                        f"IB reconnect and keepUpToDate re-subscription succeeded on "
+                        f"attempt {attempt}/{self.IB_CONNECT_MAX_ATTEMPTS}; "
+                        f"outageStart=[{outage_start}] outageEnd=[{outage_end}]. "
+                        "WARNING: no gap backfill performed; bars missed during the "
+                        "outage remain holes in the in-memory engine view")
+                    self.write_signal_log(message)
+                    self.write_debug_log(message)
+                elif attempt > 1:
+                    self.write_signal_log(
+                        f"IB startup connection/stream succeeded on attempt "
+                        f"{attempt}/{self.IB_CONNECT_MAX_ATTEMPTS}")
+                self._outage_started_at = None
+                return
+            except Exception as e:
+                if (self.is_ib_connected() and not self._ib_recovery_required
+                        and not isinstance(e, (ConnectionError, OSError, TimeoutError))):
+                    raise
+                last_error = e
+                message = (f"IB {'reconnect' if reconnect else 'connection/stream'} "
+                           f"attempt {attempt}/{self.IB_CONNECT_MAX_ATTEMPTS} failed: [{e}]")
+                self.write_signal_log(message)
+                self.write_debug_log(message)
+                if attempt < self.IB_CONNECT_MAX_ATTEMPTS:
+                    delay = self.IB_RETRY_DELAYS_SEC[attempt - 1]
+                    self.write_signal_log(
+                        f"waiting {delay} seconds before IB attempt "
+                        f"{attempt + 1}/{self.IB_CONNECT_MAX_ATTEMPTS}")
+                    self._sleep_fn(delay)
+
+        message = (f"IB connection/stream failed after "
+                   f"{self.IB_CONNECT_MAX_ATTEMPTS} attempts; stopping program")
+        if self.position != 0:
+            message += ("; open position remains protected only by broker brackets; "
+                        "n-bar and Friday exits have stopped - flatten manually in TWS/Gateway")
+        self.write_signal_log(message)
+        self.write_debug_log(message)
+        raise ConnectionError(message) from last_error
+
+    def recover_connection(self, reason="IB connection/stream recovery requested"):
+        self._mark_ib_outage(reason)
+        self._connect_with_retry(reconnect=True)
+
+    def _restore_connected_stream(self, reconnect=False):
         self.contract = self.build_contract(self.ib)
         self.log_contract_identity()
-        if self.live_trade:
-            self.ensure_execution_table_fn(tableName=self.execution_table_name)
-            self.ib.execDetailsEvent += self.on_exec_details
-        # FR-6 init step 2: fill any DB->now gap from IB, save to df + ticker1Min
-        self.backfill_gap_from_ib()
+        if not reconnect:
+            self.backfill_gap_from_ib()
+        self._subscribe_live_bars(reconnect=reconnect)
 
+    def _subscribe_live_bars(self, reconnect=False):
         if not self.bars_df.empty:
             now_et = pd.Timestamp.now(tz=ET).tz_localize(None)
             days = max(1, (now_et - self.bars_df.index.max()).days + 1)
@@ -519,19 +632,29 @@ class S4003LiveTrade:
             self.contract, endDateTime="", durationStr=f"{days} D",
             barSizeSetting="1 min", whatToShow="TRADES", useRTH=False,
             formatDate=1, keepUpToDate=True)
-        for b in bars:
+        if not bars:
+            raise ConnectionError("IB keepUpToDate subscription returned no bars")
+
+        old_bars = self.live_bars
+        if old_bars is not None and old_bars is not bars:
+            try:
+                old_bars.updateEvent -= self.on_bar_update
+            except Exception:
+                pass
+        self.live_bars = bars
+        self._stream_min_bar_ts = _et_naive(bars[-1].date) if reconnect else None
+        seed_bars = bars[-1:] if reconnect else bars
+        for b in seed_bars:
             self.bars_df.loc[_et_naive(b.date)] = [
                 b.open, b.high, b.low, b.close, max(b.volume, 0.0)]
         self._trim_rolling_history()
-        # gate entries to the live stream start (walkforward window-start
-        # gating): signals from before program start are never traded; an
-        # engine trade opened on a seeded bar is ghost-adopted in _reconcile
-        if not self.bars_df.empty:
-            self.trade_start_ts = self.bars_df.index[-1]
+        if not reconnect or self.trade_start_ts is None:
+            if not self.bars_df.empty:
+                self.trade_start_ts = self.bars_df.index[-1]
         bars.updateEvent += self.on_bar_update
-        self.live_bars = bars
         self.write_signal_log(
-            f"stream started. {self.trade_host}:{self.trade_port} "
+            f"stream {'re-subscribed (no gap backfill)' if reconnect else 'started'}. "
+            f"{self.trade_host}:{self.trade_port} "
             f"clientId={self.client_id} contract=[{self.contract.localSymbol}] "
             f"w1={self.w1} n1={self.n1} e1={self.e1} "
             f"tradeStart=[{self.trade_start_ts}] isDebug=[{self.is_debug}] "
@@ -539,11 +662,24 @@ class S4003LiveTrade:
             f"isMktOrder=[{self.is_mkt_order}] "
             f"liveTrade=[{self.live_trade}] mode=[{'LIVE' if self.live_trade else 'OBSERVE'}]")
 
+    def start_stream(self):
+        self._stopping = False
+        if self.bars_df.empty:
+            self.load_initial_history()
+        self._ensure_ib()
+        if self.live_trade:
+            self.ensure_execution_table_fn(tableName=self.execution_table_name)
+        self._connect_with_retry(reconnect=False)
+
     def on_bar_update(self, bars, has_new_bar):
         """ib_insync updateEvent callback. Sync bars into the rolling df;
         evaluate the strategy only when a new bar opens (previous bar closed)."""
         for b in bars:
-            self.bars_df.loc[_et_naive(b.date)] = [
+            bar_dt = _et_naive(b.date)
+            if (self._stream_min_bar_ts is not None
+                    and bar_dt < self._stream_min_bar_ts):
+                continue
+            self.bars_df.loc[bar_dt] = [
                 b.open, b.high, b.low, b.close, max(b.volume, 0.0)]
         self.maybe_reload_config()
         if not has_new_bar:
@@ -1109,12 +1245,19 @@ class S4003LiveTrade:
 
     # ------------------------------------------------------------------
     def stop(self):
+        self._stopping = True
+        if self.live_bars is not None:
+            try:
+                self.live_bars.updateEvent -= self.on_bar_update
+            except Exception:
+                pass
         if self.ib is not None:
             try:
                 self.ib.disconnect()
             except Exception:
                 pass
         self.write_signal_log("stopped.")
+        self.write_debug_log("stopped.")
 
 
 # ---------------------------------------------------------------------------
@@ -1122,12 +1265,20 @@ class S4003LiveTrade:
 # ---------------------------------------------------------------------------
 def main():
     trader = S4003LiveTrade()
-    trader.start_stream()
-    mode = "LIVE" if trader.live_trade else "OBSERVE (liveTrade=false - no orders)"
-    print(f"S4003 live loop running [{mode}]. Ctrl+C to stop.")
     try:
+        trader.start_stream()
+        mode = "LIVE" if trader.live_trade else "OBSERVE (liveTrade=false - no orders)"
+        print(f"S4003 live loop running [{mode}]. Ctrl+C to stop.")
         while True:
-            trader.ib.sleep(1)
+            if trader._ib_recovery_required or not trader.is_ib_connected():
+                trader.recover_connection("IB connection/stream unavailable in live loop")
+            try:
+                trader.ib.sleep(1)
+            except Exception as e:
+                if trader.is_ib_connected() and not trader._ib_recovery_required:
+                    raise
+                trader.recover_connection(f"IB event loop failure: [{e}]")
+                continue
             trader.maybe_flush_db()   # FR-6: periodic bars -> ticker1Min
     except KeyboardInterrupt:
         pass

@@ -13,11 +13,8 @@ of truth for the trading logic.
 import datetime
 import os
 import time
-from zoneinfo import ZoneInfo
 
 from ib_insync import IB, LimitOrder, MarketOrder, StopLimitOrder, StopOrder
-
-_TZ_ET = ZoneInfo("America/New_York")
 
 LOG_FILE = (r"C:\Project\ProjectLife\VSCode Algo Workspace DataFile"
             r"\trade_log\TWSTrade111.log")
@@ -239,6 +236,12 @@ def _round_child_prices(price, tick):
     return AutoTrade.get_nearest_round_to_price(price, tick, 1)
 
 
+def _gtd_expiry(seconds):
+    expiry = (datetime.datetime.now(datetime.timezone.utc)
+              + datetime.timedelta(seconds=seconds))
+    return expiry.strftime("%Y%m%d-%H:%M:%S")
+
+
 def _place_bracket(auto_trade, contract, parent, stop_child, profit_child):
     """Parent transmit=False; children chained via parentId (AFL bracket
     semantics); the LAST child placed is transmitted (AFL: when profit-take
@@ -282,8 +285,9 @@ def doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price,
     `connect_sleep_sec` seconds between attempts.
 
     Time-in-force (PRD FR-6): entry parent orders (including the entry leg
-    of a reversal) are GTD with goodTillDate = submit time + orderTimeoutSec
-    (ET); bracket stop-loss/profit-take children are always GTC; plain
+    of a reversal) are GTD with goodTillDate = parent placement time +
+    orderTimeoutSec, generated in IB's UTC format immediately before bracket
+    placement; bracket stop-loss/profit-take children are always GTC; plain
     sell/cover exits are Day. `is_intra_day` is reserved and ignored - it no
     longer changes any TIF.
 
@@ -391,12 +395,9 @@ def doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price,
 
     order_id = -2
     # FR-6 per-leg time-in-force (is_intra_day is reserved and ignored):
-    # entry parent (incl. reversal entry leg) GTD expiring at submit time +
-    # orderTimeoutSec; bracket children always GTC; plain sell/cover exits Day.
+    # entry parent GTD expiring at parent placement time + orderTimeoutSec
+    # in IB's UTC format; bracket children GTC; plain sell/cover exits Day.
     parent_tif = "GTD"
-    good_till_date = (datetime.datetime.now(_TZ_ET)
-                      + datetime.timedelta(seconds=orderTimeoutSec)
-                      ).strftime("%Y%m%d %H:%M:%S")
     child_tif = "GTC"
     exit_tif = "Day"
 
@@ -455,7 +456,7 @@ def doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price,
         else:
             parent = LimitOrder("BUY", qty1,
                                 _round_child_prices(LIMIT_PRICE_BUY, tick), tif=parent_tif)
-        parent.goodTillDate = good_till_date
+        parent.goodTillDate = _gtd_expiry(orderTimeoutSec)
         stop_child = _stop_child("SELL", qty1, STOP_PRICE_BUY, stp_lmt_order_price, child_tif)
         profit_child = (LimitOrder("SELL", qty1, PROFIT_TAKING_PRICE_BUY, tif=child_tif)
                         if is_perform_profit_taking else None)
@@ -479,7 +480,7 @@ def doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price,
         else:
             parent = LimitOrder("SELL", qty1,
                                 _round_child_prices(LIMIT_PRICE_SELL, tick), tif=parent_tif)
-        parent.goodTillDate = good_till_date
+        parent.goodTillDate = _gtd_expiry(orderTimeoutSec)
         stop_child = _stop_child("BUY", qty1, STOP_PRICE_SELL, stp_lmt_order_price, child_tif)
         profit_child = (LimitOrder("BUY", qty1, PROFIT_TAKING_PRICE_SHORT, tif=child_tif)
                         if is_perform_profit_taking else None)
@@ -507,7 +508,7 @@ def doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price,
         else:
             parent = LimitOrder("BUY", qty2,
                                 _round_child_prices(LIMIT_PRICE_BUY, tick), tif=parent_tif)
-        parent.goodTillDate = good_till_date
+        parent.goodTillDate = _gtd_expiry(orderTimeoutSec)
         # reversal children use a plain stop (AFL places STP with limit 0)
         stop_child = StopOrder("SELL", qty1, STOP_PRICE_BUY, tif=child_tif)
         profit_child = (LimitOrder("SELL", qty1, PROFIT_TAKING_PRICE_BUY, tif=child_tif)
@@ -537,7 +538,7 @@ def doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price,
         else:
             parent = LimitOrder("SELL", qty2,
                                 _round_child_prices(LIMIT_PRICE_SELL, tick), tif=parent_tif)
-        parent.goodTillDate = good_till_date
+        parent.goodTillDate = _gtd_expiry(orderTimeoutSec)
         # reversal children use a plain stop (AFL places STP with limit 0)
         stop_child = StopOrder("BUY", qty1, STOP_PRICE_SELL, tif=child_tif)
         profit_child = (LimitOrder("BUY", qty1, PROFIT_TAKING_PRICE_SHORT, tif=child_tif)
