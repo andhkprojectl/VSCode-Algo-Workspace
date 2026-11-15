@@ -21,10 +21,21 @@
 
 - [x] T7.6 Implement `liveTrade.py`: Wrapper for liveTrade mode. CLI arguments: `--strategy <id>`, actually call liveTrade test file with folder prefix <id> under under folder VS_4000_strategy. E.g. When run `liveTrade.py` with parameter --strategy S4003, actually run file `VS_4000_strategy/VS_4003_20260827_ES/6 liveTrade/S4003_live.py`
 
+## Phase 8 — Live Trade Signal Logging
+
+- [x] T8.1 Enhance `VS_4000_strategy/VS_4003_20260827_ES/6 liveTrade/S4003_live.py` and its offline tests according to PRD.md FR-6:
+    1. Extend the signal-log schema from 14 to 16 columns by appending `bidPrice,askPrice` after `execId`; rotate an existing file with an old header before writing the new header.
+    2. After `doTrade0` returns from the requested order placement, including any entry parent and bracket stop-loss/profit-take children, and immediately before writing each `PLACE_ORDER` record, call IB `reqMktData()` for the current contract and append the current bid/ask snapshot to that record.
+    3. Immediately before writing each `FILL_ORDER` record, call IB `reqMktData()` for a fresh current bid/ask snapshot and append it to that record. Quote capture must not suppress or duplicate the fill record.
+    4. Track orders submitted by this strategy and detect an order that was placed, remained completely unfilled, and was later cancelled for any reason, including GTD expiry, program/Friday cancellation, or external/broker cancellation. Use IB order-status events and reconciliation after reconnect; de-duplicate terminal cancellation handling by `orderId`.
+    5. Immediately before writing each cancellation record, call IB `reqMktData()` for current bid/ask. Write one `CANCELLED_ORDER` record per cancelled unfilled order with `dateTime`, `programName`, `symbolName`, `signalName`, `type=CANCELLED_ORDER`, `numContracts`, `orderId`, `execId` (empty because there was no execution), `bidPrice`, and `askPrice`; other shared-schema fields are empty. Do not create a `FILL_ORDER` or `tradeExecution` record for an unfilled cancellation.
+    6. Define bounded quote retrieval and cleanup: do not wait indefinitely or leak market-data subscriptions. If bid/ask is unavailable, leave the unavailable value empty, write a debug warning, and still write the required signal-log record.
+    7. Add offline acceptance coverage for the 16-column schema, quote capture before all three record types, GTD and non-GTD cancellations, bracket-child cancellations, reconnect reconciliation, duplicate-status suppression, unavailable quotes, and legacy-header rotation.
+
 
 ## STatus Overview
 | Subsystem  | File | Progress |
 | --- | --- | --- |
-| VS_4003 | [TASKS/VS_4003_tasks.md](TASKS/VS_4003_tasks.md) | 13/14 |
+| VS_4003 | [TASKS/VS_4003_tasks.md](TASKS/VS_4003_tasks.md) | 17/19 |
 | VS_0008_liveTrade (doTrade0 per-leg TIF + orderTimeoutSec) | done in code + offline tests | 1/1 |
 | VS_0006_dataFunc (hole checker for the FR-6 data-completeness SOP) | done in code + offline tests | 1/1 |

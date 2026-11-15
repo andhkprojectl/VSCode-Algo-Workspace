@@ -40,7 +40,7 @@ WalkForward Test:
 #  analysisEnd: '2026-09-11 23:59:59'
 #  analysisEnd: '2026-10-06 23:59:59'
   analysisStart: '2026-10-01 00:00:00'
-  analysisEnd: '2026-11-06 23:59:59'
+  analysisEnd: '2026-11-13 23:59:59'
   iisDays: 14                   # in-sample window, trading days
   oosDays: 1                    # out-of-sample window, trading days
   oosStepDays: 1                # roll-forward step, calendar days
@@ -71,7 +71,7 @@ Backtest Test:
   symbolName: ES
   tableName: ticker1Min
   startDate: '2026-10-01 00:00:00'                 # empty = use DB min datetime for the ticker
-  endDate: '2026-11-06 23:59:59'   # empty = use DB max datetime for the ticker
+  endDate: '2026-11-13 23:59:59'   # empty = use DB max datetime for the ticker
   initCapital: 80000.0
   commissionPerTrade: 14.50
   positionSize: 1
@@ -127,6 +127,7 @@ Live Trade:
   tradePort: 4002               # 4002 = IB Gateway paper, 7497 = TWS paper, 4001/7496 = live
   # tradePort: 7497               # 4002 = IB Gateway paper, 7497 = TWS paper, 4001/7496 = live
   clientId: 1
+  ibTimezone: UTC               # must match the IB TWS/Gateway login timezone for execution timestamps
   positionSize: 1
   initCapital: 80000.0
   tickSize: 0.25                  # FR-7: ES tick size (doTrade0 uses ibControllerTickSize = tickSize * 10000)
@@ -135,7 +136,7 @@ Live Trade:
   executionTableName: tradeExecution  # MariaDB table for actual IB execution/fill details
   # fixed walkforward parameters (TASKS.md T4.1 / PRD FR-6): copy the latest
   # walkforward-selected w1/n1 here before going live
-  w1: 2.0                       # profit take weight -> strategyS4003.profit_mult
+  w1: 1.5                       # profit take weight -> strategyS4003.profit_mult
   n1: 10                       # max open position period (bars) -> strategyS4003.stop_period1
   gateTake: true                # FR-6 daily SOP: copy the walkforward blank-OOS row's `taken` flag; false = suppress new BUY/SHORT entries today (exits/brackets unaffected)
   lookbackBars: 3000            # rolling warm-up window per evaluation (~2 trading days of 1-min bars)

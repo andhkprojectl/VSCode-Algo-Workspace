@@ -27,7 +27,7 @@
 8. After sell or cover, must not enter buy and short in same bar
 9. The broker position should always equal the strategy position (fixed 1-contract size, no partial fills per rule 13, no position at startup per rule 10). Tracked engine-only "ghost" positions are NOT mismatches: ghost-adopted trades at startup, suppressed entries under gateTake=false / the session gate, and the stale engine trade left after the Friday flatten are intentional, logged, and dispatch no orders; their later exits are suppressed too. Fatal mismatches (external error: write to log and stop program, same as rule 10) are: an unexpected position or pending order at the broker (including manual/external fills), a broker position that disagrees with a live (non-ghost) strategy position, or a live strategy position that cannot be found at the broker.
 10. if live trade program start and there is already an open position or pending order (ES only), write to log and stop program
-11. Debug log content: one record per qualifying new-bar event and the minimum fields: bar timestamp/timezone, OHLCV, all four signal values, event/action, position before/after, every `doTrade0` argument, result/error, and order IDs
+11. for CME exchange close time, suppose weekly open on Monday and close on Fri. Tue, Wed, Thu trade available 24 hours. Sat, Sun  cannot trade. Mon CME open time and Fri close time set in config file cmeOpenTime, cmeCloseTime. ignore daily maintenance break (17:00–18:00 ET) from Mon to Fri
 12. some cases handle
     - BUY occurs while short (same-bar reversal, allowed): one doTrade0 call with two legs — COVER positionSize (closes the short) + BUY positionSize (opens the long, new stop/profit bracket attached to this leg). Net effect equals a single 2x buy order. The old short's bracket is cancelled first (cancel_pending_order).
     - SHORT occurs while long (same-bar reversal, allowed): one doTrade0 call with two legs — SELL positionSize (closes the long) + SHORT positionSize (opens the short, new stop/profit bracket attached to this leg). Net effect equals a single 2x sell order. The old long's bracket is cancelled first (cancel_pending_order).
@@ -40,8 +40,6 @@
     - formatDate. set to 1 (live stream only; ingestion uses formatDate=2 and
       normalizes UTC -> naive US/Eastern; all DB datetime1 values are ET-naive,
       and a trading day is the ET calendar date of the bar timestamp)
-15. signal log field refer to C:\Project\ProjectLife\VSCode Algo Workspace DataFile\VS_4003_20260827_ES\liveTrade\S4003_live_signals.log as reference
-16. for CME exchange close time, suppose weekly open on Monday and close on Fri. Tue, Wed, Thu trade available 24 hours. Sat, Sun  cannot trade. Mon CME open time and Fri close time set in config file cmeOpenTime, cmeCloseTime. ignore daily maintenance break (17:00–18:00 ET) from Mon to Fri
 
 
     

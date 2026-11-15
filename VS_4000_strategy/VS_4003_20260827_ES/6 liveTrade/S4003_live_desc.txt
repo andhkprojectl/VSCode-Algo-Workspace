@@ -35,7 +35,7 @@ Normal startup and runtime sequence:
    future, the current front-month future resolved from ContFuture, or a stock
    contract, depending on the configuration. At startup it prints and writes
    the IB ContractDetails longName, localSymbol, expiry, exchange, and currency
-   to the signal log and, when isDebug=true, trade_debug.log.
+   to trade_debug.log, regardless of isDebug.
 
 4. In LIVE mode only, it ensures that the execution table exists and subscribes
    to IB execution-detail events.
@@ -148,22 +148,53 @@ Database persistence:
   dbFlushLookbackMin minutes, excluding the current incomplete minute, using
   upsert behavior.
 - In LIVE mode, IB fills for this trader's submitted orders are converted to
-  execution records and saved idempotently by IB execId. A fill arriving before
-  order registration is held temporarily and saved after registration.
+  FILL_ORDER CSV records and execution records saved idempotently by IB execId.
+  CSV logging and MariaDB persistence are independent, so a DB failure does not
+  suppress the fill record. A fill arriving before order registration is held
+  temporarily and processed after registration. Completely unfilled orders that
+  are later cancelled for any reason produce CANCELLED_ORDER records, using
+  orderStatusEvent plus reconciliation after order dispatch and reconnect.
+  Partial fills exclude an order from CANCELLED_ORDER; its executions still
+  produce FILL_ORDER records. Terminal cancellations are de-duplicated by orderId.
 
 Outputs under Live Trade.outputFolder:
 
 - S4003_live_signals.log
-  Startup, stream, signal/order, database flush, execution, error, and shutdown
-  messages. These messages are also printed to the console.
+  Contains only PLACE_ORDER, FILL_ORDER and CANCELLED_ORDER records in this
+  16-column CSV schema:
+  dateTime, programName, symbolName, signalName, type, limitPrice,
+  stopLossPrice, profitTakePrice, numContracts, returnCode, fillPrice,
+  commission, orderId, execId, bidPrice, askPrice. PLACE_ORDER records contain
+  the first newly observed IB order ID in orderId (the parent order for a
+  bracket, shared by both legs of a reversal), or leave it blank when no new
+  order is observed. FILL_ORDER and CANCELLED_ORDER records contain the actual
+  filled/cancelled order's IB order ID; CANCELLED_ORDER has empty execId because
+  no execution occurred. Immediately before every record, a fresh current
+  bid/ask snapshot is requested with reqMktData using bounded polling and
+  cancelMktData cleanup. Unavailable values are blank with a debug warning and
+  never suppress the record. A legacy free-text file or CSV file with an old
+  header is rotated to S4003_live_signals_legacy_<timestamp>.log before the new
+  header is written.
 - S4003_doTrade0_debug.log
   Detailed doTrade0/IB order log. S4003_live.py redirects ibAutotrade.LOG_FILE
   to this path.
 - trade_debug.log
-  Written only when isDebug=true. Contains per-new-bar OHLCV, signal flags,
-  order parameters/results, order IDs, position state, and execution details.
+  Always contains operational events, startup/shutdown, stream/reconnect,
+  configuration, gate/cancellation, complete order arguments/results/IDs,
+  execution persistence, non-stream IB errors/rejections, warnings, and errors.
+  isDebug=true adds per-new-bar New York-offset timestamps, OHLCV, all four
+  signal flags, positionBefore/positionAfter, hasNewBar, and verbose execution
+  diagnostics. Non-order evaluations use the same before/after position and
+  NOT_CALLED; verbose records are suppressed when isDebug=false.
 - Configured MariaDB execution table (default tradeExecution)
   Actual IB execution/fill records in LIVE mode.
+
+Signal/debug log timestamps use America/New_York with an explicit numeric UTC
+offset. Before connecting, _ensure_ib() assigns ibTimezone to IB.TimezoneTWS so
+ib_insync decodes timezone-less execution times using the Gateway login timezone
+rather than the computer's local timezone. Execution timestamps are converted
+from IB UTC to New York time for the CSV while remaining naive UTC in the
+MariaDB executionTimeUtc field.
 
 No RF model is loaded: the RandomForest gate is backtest-only research
 (PRD.md FR-3/FR-6). The modelFile config key and the _passes_rf_gate hook
@@ -298,6 +329,13 @@ IB connection parameters:
   Current: 1. Default: 1.
   IB API client ID for both the connection and order function.
 
+- ibTimezone
+  Current: UTC. Default: UTC.
+  Timezone assigned to IB.TimezoneTWS before connecting. It must match the IB
+  TWS/Gateway login timezone so timezone-less execution timestamps are decoded
+  correctly instead of being interpreted in the computer's local timezone.
+  Changing it requires a program restart.
+
 Strategy and account parameters:
 
 - w1
@@ -403,7 +441,8 @@ Safety, logging, and persistence parameters:
 
 - isDebug
   Current: true. Default: false.
-  Enables trade_debug.log and detailed execution debug records.
+  Enables verbose per-new-bar and diagnostic records in trade_debug.log.
+  Required operational events and warnings/errors are written even when false.
 
 - executionTableName
   Current: tradeExecution. Default: tradeExecution.
@@ -459,16 +498,35 @@ S4003LiveTrade constructor and logging:
   or injected functions, and initializes rolling bars, order, position, and
   execution-tracking state.
 
-- write_signal_log(message)
-  Appends a timestamped S4003_live message to S4003_live_signals.log and prints
-  it to the console.
+- _log_timestamp(value=None)  (static method)
+  Converts the supplied timestamp, or the current time, to America/New_York and
+  returns second precision with an explicit numeric UTC offset.
+
+- _ensure_signal_log_header()
+  Creates the 16-column CSV header for a new signal log. Rotates an existing
+  legacy free-text file or old-header CSV first instead of mixing schemas.
+
+- _valid_quote_price(value) / _get_signal_quote(record_type)
+  Validates positive finite prices and obtains a fresh bid/ask snapshot with
+  reqMktData. Polling is bounded by quote_wait_sec/quote_poll_sec and uses the
+  existing IB event loop. cancelMktData runs after each request, including error
+  paths. Missing values produce a debug warning and blank CSV fields.
+
+- write_signal_log(signal_name, record_type, ...)
+  Captures fresh bid/ask immediately before writing one thread-safe PLACE_ORDER,
+  FILL_ORDER or CANCELLED_ORDER CSV row, with empty fields for values not
+  applicable to that record type. Quote failure never suppresses the row.
 
 - write_debug_log(message)
-  Appends a timestamped message to trade_debug.log only when isDebug=true.
+  Appends an always-on, New York-timestamped operational message to
+  trade_debug.log and prints it to the console.
+
+- write_verbose_debug_log(message)
+  Writes a debug message only when isDebug=true.
 
 - _write_bar_debug(bar_dt, raw_buy=0, raw_short=0, action=None)
-  Writes the latest bar's OHLCV, BUY/SELL/SHORT/COVER flags, event, complete
-  order details/result, order IDs, and tracked position to the debug log.
+  When isDebug=true, writes the latest bar's OHLCV, BUY/SELL/SHORT/COVER flags,
+  event, complete order details/result, order IDs, and tracked position.
 
 History loading, backfill, and persistence:
 
@@ -552,31 +610,54 @@ Order dispatch and order/fill tracking:
   Takes a best-effort snapshot of order IDs from self.ib.trades(). Used to
   identify orders newly submitted by doTrade0.
 
-- _register_new_orders(before)
-  Adds newly observed order IDs to submitted_order_ids, saves any fills that
-  arrived before registration, and returns the sorted new IDs.
+- _order_signal_and_quantity(trade, legs) / _register_new_orders(before, legs=None)
+  Registers newly observed order IDs with their strategy action and submitted
+  quantity. Bracket children of BUY map to SELL and children of SHORT map to
+  COVER; entry parents retain BUY/SHORT. Processes fills and cancellations that
+  arrived before registration, then returns the sorted new IDs.
+
+- _reconcile_executions() / _reconcile_order_statuses()
+  Replays fills and terminal order statuses exposed by self.ib.trades() as the
+  secondary recovery paths after doTrade0 calls and successful reconnects.
+  execId and orderId de-duplication prevent duplicate records.
 
 - _take(event, bar_dt, *, buy, sell, short, cover, limit_price, stop_loss,
         profit_take, new_pos)
   Builds the action and complete doTrade0 parameter set. In LIVE mode it calls
-  do_trade_fn with the existing IB connection, qualified contract, signal flags,
-  prices, position size, tick/TIF/order-type/slippage settings, symbolType,
-  host, port, and clientId. Registers new order IDs and logs the result. In
-  OBSERVE mode it records doTrade0 as SKIPPED. Updates strategy-side position.
+  do_trade_fn with the existing IB connection, registers/reconciles orders,
+  fills and cancellations, and writes PLACE_ORDER after the call for return
+  codes 1, 0, and -1. Each placement row obtains its own bid/ask snapshot after
+  all requested bracket orders have been submitted. A reversal writes exit then
+  entry records with positionSize per leg. Full arguments/results/order IDs go
+  to trade_debug.log. OBSERVE mode records doTrade0 as SKIPPED only in debug
+  output and writes no signal CSV row.
+
+- on_order_status(trade, detected_at=None) / _save_cancellation_record(...)
+  IB orderStatusEvent callback for Cancelled, ApiCancelled and Inactive. Holds
+  early events until registration, excludes orders with fills, and writes one
+  CANCELLED_ORDER per completely unfilled submitted order regardless of whether
+  cancellation was caused by GTD, the program/Friday flatten, or an external/
+  broker action. Records the strategy action, submitted quantity, orderId,
+  detection timestamp and fresh bid/ask; execId is blank and no execution DB
+  record is created. Repeated terminal events and reconciliation are deduped.
 
 - on_exec_details(trade, fill)
-  IB execDetailsEvent callback. Filters by symbol and duplicate execId, builds a
-  record containing strategy S4003, ticker, orderId, execId, UTC execution time,
-  side, quantity, price, exchange, and account. Saves immediately for a known
-  submitted order or defers the record until order registration.
+  IB execDetailsEvent callback and primary fill trigger. Filters by symbol and
+  duplicate execId, builds a record containing strategy S4003, ticker, orderId,
+  execId, UTC execution time, side, quantity, price, actual IB commission,
+  exchange, and account. Processes a known submitted order immediately or
+  defers it until registration. Each distinct execution, including partial
+  fills, is handled independently.
 
 - _save_execution_record(record)
-  Deduplicates by execId, calls save_execution_fn(record,
-  tableName=executionTableName), logs success/failure, and returns the DB save
-  result or 0.
+  Captures fresh bid/ask and writes one FILL_ORDER row per execId with BOT/SLD
+  mapped to BUY/SELL, actual quantity/price, New York execution time, and
+  commission (blank with a warning if unavailable). Then calls
+  save_execution_fn independently; a DB failure is logged without removing or
+  duplicating the CSV record.
 
 - stop()
-  Best-effort IB disconnect followed by a shutdown signal-log entry.
+  Best-effort IB disconnect followed by an always-on shutdown debug-log entry.
 
 
 3.2 Imported project functions and classes

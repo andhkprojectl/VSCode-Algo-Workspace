@@ -58,17 +58,23 @@ at the last completed bar's close (Day TIF). No new entries from then to the
 weekend.
 
 Outputs (config `Live Trade`.outputFolder):
-  S4003_live_signals.log     - buy/short/sell/cover and execution events
+  S4003_live_signals.log     - 16-column PLACE_ORDER/FILL_ORDER/CANCELLED_ORDER
+                               CSV with a fresh reqMktData bid/ask snapshot per
+                               record; legacy/old-header files are rotated
   S4003_doTrade0_debug.log   - doTrade0/IB order debug log
-  trade_debug.log            - when isDebug=true, per-new-bar OHLCV, signals,
-                               complete order parameters/results, and fills
+  trade_debug.log            - always-on operational events and order details;
+                               isDebug=true adds per-new-bar OHLCV/signals and
+                               verbose execution diagnostics
 
 Import-safe: no IB/DB connection and no config access at import time.
 """
 
+import csv
 import json
+import math
 import os
 import sys
+import threading
 import time as time_module
 from datetime import datetime, time, timedelta
 from pathlib import Path
@@ -102,8 +108,13 @@ import mariaDb  # noqa: E402      (saveDfToTicker5Min upsert, FR-6 init/flush)
 from S4003_walkforward import _simulate_fast  # noqa: E402
 
 ET = ZoneInfo("America/New_York")
-PROGRAM_NAME = "S4003_live"
+PROGRAM_NAME = "S4003_live.py"
 SIGNAL_LOG_NAME = "S4003_live_signals.log"
+SIGNAL_LOG_FIELDS = (
+    "dateTime", "programName", "symbolName", "signalName", "type",
+    "limitPrice", "stopLossPrice", "profitTakePrice", "numContracts",
+    "returnCode", "fillPrice", "commission", "orderId", "execId",
+    "bidPrice", "askPrice")
 DOTRADE0_LOG_NAME = "S4003_doTrade0_debug.log"
 DEBUG_LOG_NAME = "trade_debug.log"
 _ENV_PATH = _ROOT / "VS_0002_config" / ".env"
@@ -184,6 +195,7 @@ class S4003LiveTrade:
         self.trade_host = cfg.get("tradeHost", "127.0.0.1")
         self.trade_port = int(cfg.get("tradePort", 4002))
         self.client_id = int(cfg.get("clientId", 1))
+        self.ib_timezone = str(cfg.get("ibTimezone", "UTC"))
         self.position_size = int(cfg.get("positionSize", 1))
         self.live_trade = bool(cfg.get("liveTrade", False))
         self.is_debug = bool(cfg.get("isDebug", False))
@@ -247,6 +259,8 @@ class S4003LiveTrade:
                                   if save_execution_fn is None else save_execution_fn)
         self._ib_factory = ib_factory
         self._sleep_fn = time_module.sleep if sleep_fn is None else sleep_fn
+        self.quote_wait_sec = 2.0
+        self.quote_poll_sec = 0.1
 
         self.bars_df = pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
         self.position = 0            # +1 long, -1 short, 0 flat (strategy-side view)
@@ -256,8 +270,15 @@ class S4003LiveTrade:
         self.last_eval_bar_dt = None  # dedup: evaluate each new bar once
         self.last_db_flush = None    # wall-clock of the last periodic DB flush
         self.submitted_order_ids = set()
+        self.submitted_order_details = {}
         self.pending_executions = {}
         self.saved_execution_ids = set()
+        self.logged_execution_ids = set()
+        self.pending_cancellations = {}
+        self.handled_cancelled_order_ids = set()
+        self.logged_cancelled_order_ids = set()
+        self._signal_log_lock = threading.Lock()
+        self._debug_log_lock = threading.Lock()
         self._last_engine_event = "HOLD"
         self._last_engine_exit = None
         self.ib = None
@@ -276,22 +297,142 @@ class S4003LiveTrade:
     # ------------------------------------------------------------------
     # logging
     # ------------------------------------------------------------------
-    def write_signal_log(self, message):
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        line = f"{timestamp};{PROGRAM_NAME};{message}\n"
+    @staticmethod
+    def _log_timestamp(value=None):
+        timestamp = pd.Timestamp.now(tz=ET) if value is None else pd.Timestamp(value)
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.tz_localize(ET)
+        else:
+            timestamp = timestamp.tz_convert(ET)
+        return timestamp.isoformat(sep=" ", timespec="seconds")
+
+    def _ensure_signal_log_header(self):
         os.makedirs(self.output_folder, exist_ok=True)
-        with open(self.signal_log_path, "a", encoding="utf-8") as fh:
-            fh.write(line)
-        print(line.strip())
+        expected_header = ",".join(SIGNAL_LOG_FIELDS)
+        if os.path.exists(self.signal_log_path) and os.path.getsize(self.signal_log_path) > 0:
+            with open(self.signal_log_path, "r", encoding="utf-8", errors="replace") as fh:
+                first_line = fh.readline().rstrip("\r\n")
+            if first_line == expected_header:
+                return
+            stem, suffix = os.path.splitext(SIGNAL_LOG_NAME)
+            stamp = datetime.now(ET).strftime("%Y%m%d_%H%M%S")
+            rotated_path = os.path.join(
+                self.output_folder, f"{stem}_legacy_{stamp}{suffix}")
+            counter = 1
+            while os.path.exists(rotated_path):
+                rotated_path = os.path.join(
+                    self.output_folder, f"{stem}_legacy_{stamp}_{counter}{suffix}")
+                counter += 1
+            os.replace(self.signal_log_path, rotated_path)
+            self.write_debug_log(f"legacy signal log rotated to [{rotated_path}]")
+        with open(self.signal_log_path, "a", encoding="utf-8", newline="") as fh:
+            if fh.tell() == 0:
+                csv.writer(fh, lineterminator="\n").writerow(SIGNAL_LOG_FIELDS)
+
+    @staticmethod
+    def _valid_quote_price(value):
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return None
+        return value if math.isfinite(value) and value > 0 else None
+
+    def _get_signal_quote(self, record_type):
+        bid_price = None
+        ask_price = None
+        request_error = None
+        req = getattr(self.ib, "reqMktData", None)
+        if self.contract is None or not callable(req):
+            self.write_debug_log(
+                f"signal quote unavailable for {record_type}: IB contract/reqMktData "
+                "unavailable; bidPrice/askPrice left blank")
+            return bid_price, ask_price
+
+        request_started = False
+        try:
+            request_started = True
+            ticker = req(self.contract, "", False, False)
+            poll_interval = self.quote_poll_sec
+            poll_count = max(1, int(math.ceil(self.quote_wait_sec / poll_interval)))
+            for poll_index in range(poll_count):
+                bid_price = self._valid_quote_price(getattr(ticker, "bid", None))
+                ask_price = self._valid_quote_price(getattr(ticker, "ask", None))
+                if bid_price is not None and ask_price is not None:
+                    break
+                if poll_index + 1 >= poll_count:
+                    break
+                sleep_fn = getattr(self.ib, "sleep", None)
+                if not callable(sleep_fn):
+                    break
+                elapsed = poll_index * poll_interval
+                sleep_fn(min(poll_interval, max(0.0, self.quote_wait_sec - elapsed)))
+        except Exception as e:
+            request_error = e
+        finally:
+            if request_started:
+                try:
+                    cancel = getattr(self.ib, "cancelMktData", None)
+                    if callable(cancel):
+                        cancel(self.contract)
+                except Exception as e:
+                    self.write_debug_log(
+                        f"signal quote cleanup ERROR for {record_type}: [{e}]")
+
+        missing = [name for name, value in (("bidPrice", bid_price),
+                                            ("askPrice", ask_price)) if value is None]
+        if request_error is not None or missing:
+            details = []
+            if request_error is not None:
+                details.append(f"error=[{request_error}]")
+            if missing:
+                details.append(f"missing={','.join(missing)}")
+            self.write_debug_log(
+                f"signal quote unavailable for {record_type}: {';'.join(details)}; "
+                "unavailable fields left blank")
+        return bid_price, ask_price
+
+    def write_signal_log(self, signal_name, record_type, *, date_time=None,
+                         limit_price=None, stop_loss_price=None,
+                         profit_take_price=None, num_contracts=None,
+                         return_code=None, fill_price=None, commission=None,
+                         order_id=None, exec_id=None):
+        bid_price, ask_price = self._get_signal_quote(record_type)
+        row = {
+            "dateTime": self._log_timestamp(date_time),
+            "programName": PROGRAM_NAME,
+            "symbolName": self.symbol,
+            "signalName": signal_name,
+            "type": record_type,
+            "limitPrice": limit_price,
+            "stopLossPrice": stop_loss_price,
+            "profitTakePrice": profit_take_price,
+            "numContracts": num_contracts,
+            "returnCode": return_code,
+            "fillPrice": fill_price,
+            "commission": commission,
+            "orderId": order_id,
+            "execId": exec_id,
+            "bidPrice": bid_price,
+            "askPrice": ask_price,
+        }
+        with self._signal_log_lock:
+            self._ensure_signal_log_header()
+            with open(self.signal_log_path, "a", encoding="utf-8", newline="") as fh:
+                csv.writer(fh, lineterminator="\n").writerow(
+                    ["" if row[field] is None else row[field]
+                     for field in SIGNAL_LOG_FIELDS])
 
     def write_debug_log(self, message):
-        if not self.is_debug:
-            return
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        line = f"{timestamp};{PROGRAM_NAME};{message}\n"
+        line = f"{self._log_timestamp()};{PROGRAM_NAME};{message}\n"
         os.makedirs(self.output_folder, exist_ok=True)
-        with open(self.debug_log_path, "a", encoding="utf-8") as fh:
-            fh.write(line)
+        with self._debug_log_lock:
+            with open(self.debug_log_path, "a", encoding="utf-8") as fh:
+                fh.write(line)
+        print(line.strip())
+
+    def write_verbose_debug_log(self, message):
+        if self.is_debug:
+            self.write_debug_log(message)
 
     def _write_bar_debug(self, bar_dt, raw_buy=0, raw_short=0, action=None):
         if not self.is_debug or self.bars_df.empty:
@@ -302,6 +443,8 @@ class S4003LiveTrade:
         sell = int(action["sell"]) if action else int(self._last_engine_exit == "SELL")
         cover = int(action["cover"]) if action else int(self._last_engine_exit == "COVER")
         event = action["event"] if action else self._last_engine_event
+        position_before = action["pos_before"] if action else self.position
+        position_after = action["pos_after"] if action else self.position
         ohlcv = {key: float(bar[key]) for key in ("open", "high", "low", "close", "volume")}
         if action:
             order = dict(action["order_params"])
@@ -313,10 +456,10 @@ class S4003LiveTrade:
         signal = {"buy": buy, "sell": sell, "short": short, "cover": cover,
                   "event": event}
         self.write_debug_log(
-            f"bar=[{bar_dt}];OHLCV={json.dumps(ohlcv, sort_keys=True)};"
+            f"bar=[{self._log_timestamp(bar_dt)}];OHLCV={json.dumps(ohlcv, sort_keys=True)};"
             f"signal={json.dumps(signal, sort_keys=True, default=str)};"
             f"order={json.dumps(order, sort_keys=True, default=str)};"
-            f"position=[{self.position}]")
+            f"positionBefore=[{position_before}];positionAfter=[{position_after}]")
 
 
     # ------------------------------------------------------------------
@@ -328,7 +471,7 @@ class S4003LiveTrade:
         df = load_1Min_data_from_db(self.symbol, str(start), str(end))
         df.index = pd.DatetimeIndex(df.index)
         self.bars_df = df[["open", "high", "low", "close", "volume"]].sort_index()
-        self.write_signal_log(
+        self.write_debug_log(
             f"initial history loaded. symbol=[{self.symbol}] bars=[{len(self.bars_df)}] "
             f"initMonths=[{self.init_months}] "
             f"range=[{self.bars_df.index.min()}]..[{self.bars_df.index.max()}]")
@@ -358,19 +501,19 @@ class S4003LiveTrade:
             return 0
         prev_min = self._prev_minute_et(now)
         if self.bars_df.empty:
-            self.write_signal_log(
+            self.write_debug_log(
                 "gap backfill skipped: in-memory dataframe empty "
                 "(stream seed will cover recent bars)")
             return 0
         last_bar = self.bars_df.index.max()
         if last_bar >= prev_min:
-            self.write_signal_log(
+            self.write_debug_log(
                 f"gap backfill not needed. last bar=[{last_bar}] "
                 f"prev minute=[{prev_min}]")
             return 0
         start = last_bar + pd.Timedelta(minutes=1)
         fetch_end = prev_min + pd.Timedelta(minutes=1) if start == prev_min else prev_min
-        self.write_signal_log(
+        self.write_debug_log(
             f"gap backfill from IB. [{start}]..[{prev_min}] (ingest.py logic)")
         df = self.fetch_history_fn(
             conn1=self.ib, symbolName=self.symbol,
@@ -381,13 +524,13 @@ class S4003LiveTrade:
             futureExpireDate=self.future_expire_date,
             futureExchange=self.future_exchange)
         if df is None or df.empty:
-            self.write_signal_log("gap backfill: IB returned no bars")
+            self.write_debug_log("gap backfill: IB returned no bars")
             return 0
         idx = pd.to_datetime(df["date"].astype(str) + " " + df["time"].astype(str))
         keep = (idx >= start) & (idx <= prev_min)
         df = df.loc[keep].copy()
         if df.empty:
-            self.write_signal_log("gap backfill: IB returned no bars in the requested gap")
+            self.write_debug_log("gap backfill: IB returned no bars in the requested gap")
             return 0
         idx = pd.to_datetime(df["date"].astype(str) + " " + df["time"].astype(str))
         # persist to MariaDB first (same save as ingest.py)
@@ -402,7 +545,7 @@ class S4003LiveTrade:
         }, index=idx)
         self.bars_df = pd.concat([self.bars_df, gap])
         self._trim_rolling_history()
-        self.write_signal_log(
+        self.write_debug_log(
             f"gap backfill done. bars=[{len(gap)}] saved to {self.table_name} "
             f"and merged; last bar now=[{self.bars_df.index.max()}]")
         return len(gap)
@@ -445,7 +588,7 @@ class S4003LiveTrade:
             "volume": win["volume"].to_numpy(float),
         })
         n = self.save_df_fn(df_db, tableName=self.table_name, isOverride=True)
-        self.write_signal_log(
+        self.write_debug_log(
             f"db flush. saved [{n}] bars [{win.index.min()}]..[{win.index.max()}] "
             f"to {self.table_name}")
         return n
@@ -463,7 +606,7 @@ class S4003LiveTrade:
         try:
             self.flush_recent_bars_to_db(now=now)
         except Exception as e:
-            self.write_signal_log(f"db flush ERROR. [{e}]")
+            self.write_debug_log(f"db flush ERROR. [{e}]")
 
     # ------------------------------------------------------------------
     # contract (ibAutotrade symbol_type: 1 = future, 2 = stock)
@@ -502,7 +645,6 @@ class S4003LiveTrade:
             f"expiry=[{getattr(contract, 'lastTradeDateOrContractMonth', '')}];"
             f"exchange=[{getattr(contract, 'exchange', '')}];"
             f"currency=[{getattr(contract, 'currency', '')}]")
-        self.write_signal_log(message)
         self.write_debug_log(message)
 
     # ------------------------------------------------------------------
@@ -516,10 +658,12 @@ class S4003LiveTrade:
             self.ib = IB()
         else:
             self.ib = self._ib_factory()
+        self.ib.TimezoneTWS = self.ib_timezone
         self.ib.disconnectedEvent += self.on_ib_disconnected
         self.ib.errorEvent += self.on_ib_error
         if self.live_trade:
             self.ib.execDetailsEvent += self.on_exec_details
+            self.ib.orderStatusEvent += self.on_order_status
 
     def is_ib_connected(self):
         if self.ib is None:
@@ -538,8 +682,7 @@ class S4003LiveTrade:
         self._outage_started_at = datetime.now(ET)
         message = (f"IB connection/stream outage detected; reason=[{reason}] "
                    f"outageStart=[{self._outage_started_at}]")
-        self.write_signal_log(f"WARNING: {message}")
-        self.write_debug_log(message)
+        self.write_debug_log(f"WARNING: {message}")
 
     def on_ib_disconnected(self):
         self._mark_ib_outage("IB disconnectedEvent")
@@ -552,6 +695,10 @@ class S4003LiveTrade:
         if error_code == 162 and stream_req_id is not None and req_id == stream_req_id:
             self._mark_ib_outage(
                 f"keepUpToDate stream dropped (IB error {error_code}): {error_string}")
+            return
+        self.write_debug_log(
+            f"IB error reqId=[{req_id}];code=[{error_code}];"
+            f"message=[{error_string}];contract=[{contract}]")
 
     def _connect_with_retry(self, reconnect=False):
         last_error = None
@@ -577,10 +724,9 @@ class S4003LiveTrade:
                         f"outageStart=[{outage_start}] outageEnd=[{outage_end}]. "
                         "WARNING: no gap backfill performed; bars missed during the "
                         "outage remain holes in the in-memory engine view")
-                    self.write_signal_log(message)
                     self.write_debug_log(message)
                 elif attempt > 1:
-                    self.write_signal_log(
+                    self.write_debug_log(
                         f"IB startup connection/stream succeeded on attempt "
                         f"{attempt}/{self.IB_CONNECT_MAX_ATTEMPTS}")
                 self._outage_started_at = None
@@ -592,11 +738,10 @@ class S4003LiveTrade:
                 last_error = e
                 message = (f"IB {'reconnect' if reconnect else 'connection/stream'} "
                            f"attempt {attempt}/{self.IB_CONNECT_MAX_ATTEMPTS} failed: [{e}]")
-                self.write_signal_log(message)
                 self.write_debug_log(message)
                 if attempt < self.IB_CONNECT_MAX_ATTEMPTS:
                     delay = self.IB_RETRY_DELAYS_SEC[attempt - 1]
-                    self.write_signal_log(
+                    self.write_debug_log(
                         f"waiting {delay} seconds before IB attempt "
                         f"{attempt + 1}/{self.IB_CONNECT_MAX_ATTEMPTS}")
                     self._sleep_fn(delay)
@@ -606,7 +751,6 @@ class S4003LiveTrade:
         if self.position != 0:
             message += ("; open position remains protected only by broker brackets; "
                         "n-bar and Friday exits have stopped - flatten manually in TWS/Gateway")
-        self.write_signal_log(message)
         self.write_debug_log(message)
         raise ConnectionError(message) from last_error
 
@@ -620,6 +764,9 @@ class S4003LiveTrade:
         if not reconnect:
             self.backfill_gap_from_ib()
         self._subscribe_live_bars(reconnect=reconnect)
+        if reconnect:
+            self._reconcile_executions()
+            self._reconcile_order_statuses()
 
     def _subscribe_live_bars(self, reconnect=False):
         if not self.bars_df.empty:
@@ -652,7 +799,7 @@ class S4003LiveTrade:
             if not self.bars_df.empty:
                 self.trade_start_ts = self.bars_df.index[-1]
         bars.updateEvent += self.on_bar_update
-        self.write_signal_log(
+        self.write_debug_log(
             f"stream {'re-subscribed (no gap backfill)' if reconnect else 'started'}. "
             f"{self.trade_host}:{self.trade_port} "
             f"clientId={self.client_id} contract=[{self.contract.localSymbol}] "
@@ -684,7 +831,8 @@ class S4003LiveTrade:
         self.maybe_reload_config()
         if not has_new_bar:
             return
-        self.write_debug_log(f"hasNewBar=True;bar=[{self.bars_df.index[-1]}]")
+        self.write_verbose_debug_log(
+            f"hasNewBar=True;bar=[{self._log_timestamp(self.bars_df.index[-1])}]")
         self._trim_rolling_history()
         self.evaluate_latest_bar()
         self.maybe_flush_db()
@@ -740,14 +888,14 @@ class S4003LiveTrade:
                     continue
                 self.ib.cancelOrder(trade.order)
                 cancelled += 1
-                self.write_signal_log(
+                self.write_debug_log(
                     f"Friday flatten: cancelled unfilled order "
                     f"{getattr(trade.order, 'orderId', '?')} for {symbol}")
         except Exception as e:
-            self.write_signal_log(
+            self.write_debug_log(
                 f"Friday flatten: cancel open orders failed for {symbol}: [{e}]")
             return
-        self.write_signal_log(
+        self.write_debug_log(
             f"Friday flatten (cmeCloseTime {self.cme_close_time} - 5 min): "
             f"{cancelled} unfilled order(s) cancelled for {symbol} "
             f"(entry parents and bracket children)")
@@ -798,7 +946,7 @@ class S4003LiveTrade:
                 sig.iloc[today_pos, sig.columns.get_loc("shortSig")] = 0
             if raw_buy or raw_short:
                 gate_note = " (gateTake=false, entry suppressed)"
-                self.write_signal_log(
+                self.write_debug_log(
                     f"gateTake=false: suppressed new "
                     f"{'BUY' if raw_buy else 'SHORT'} entry on bar [{cur_dt}]")
         state = self._session_state(cur_dt)
@@ -811,7 +959,7 @@ class S4003LiveTrade:
             self._cancel_pending_entry_parents(cur_dt)
             if self.position != 0:
                 close_px = float(sig["Close"].iloc[-2]) if len(sig) > 1 else float(sig["Close"].iloc[-1])
-                self.write_signal_log(
+                self.write_debug_log(
                     f"Friday flatten (cmeCloseTime {self.cme_close_time} - 5 min): "
                     f"force exit at last completed bar close {close_px:.2f}")
                 action = self._exit_order("Long" if self.position > 0 else "Short",
@@ -830,7 +978,7 @@ class S4003LiveTrade:
             sig.iloc[out_pos, sig.columns.get_loc("shortSig")] = 0
         if state != "in_session" and (raw_buy or raw_short):
             gate_note = f" (session gate {state}, entry suppressed)"
-            self.write_signal_log(
+            self.write_debug_log(
                 f"session gate ({state}): suppressed new "
                 f"{'BUY' if raw_buy else 'SHORT'} entry on bar [{cur_dt}]")
         # same per-window inputs as S4003_walkforward._window_data: python
@@ -897,7 +1045,7 @@ class S4003LiveTrade:
                 # trade vanished from the sim: the entry bar completed and the
                 # engine voided the trade (AFL same-bar cancel, Buy[i]=0)
                 self._last_engine_event = f"VOID {prev['type']} (same-bar cancel)"
-                self.write_signal_log(
+                self.write_debug_log(
                     f"engine voided {prev['type']} entry=[{prev['entry_dt']}] "
                     f"(same-bar cancel); broker bracket governs the real fill. "
                     f"bar=[{cur_dt}]")
@@ -906,7 +1054,7 @@ class S4003LiveTrade:
                 self._last_engine_exit = "SELL" if prev["type"] == "Long" else "COVER"
                 self._last_engine_event = (
                     f"{self._last_engine_exit} ({close['reason']}) via broker bracket")
-                self.write_signal_log(
+                self.write_debug_log(
                     f"{prev['type']} exit [{close['reason']}] handled by broker "
                     f"bracket. entry=[{prev['entry_dt']}] "
                     f"exit=[{close['exit_dt']}] price=[{close['exit_price']:.2f}]")
@@ -915,7 +1063,7 @@ class S4003LiveTrade:
                 if prev.get("ghost"):
                     self._last_engine_event = (
                         f"GHOST {prev['type']} ended ({close['reason']})")
-                    self.write_signal_log(
+                    self.write_debug_log(
                         f"ghost {prev['type']} ended [{close['reason']}], no "
                         f"order (entry was never dispatched). "
                         f"entry=[{prev['entry_dt']}]")
@@ -937,7 +1085,7 @@ class S4003LiveTrade:
             # missed bars): cannot place a retroactive order - track it as a
             # ghost so its later exits never emit orders either
             self._last_engine_event = f"{side} (ghost-adopted; no order)"
-            self.write_signal_log(
+            self.write_debug_log(
                 f"engine {side} entry=[{open_tr['entry_dt']}] predates the "
                 f"live bar [{cur_dt}] - ghost-adopted, no orders")
             self._adopt(open_tr, ghost=True)
@@ -1007,7 +1155,7 @@ class S4003LiveTrade:
         self.n1 = int(n1)
         strategyS4003.profit_mult = self.w1
         strategyS4003.stop_period1 = self.n1
-        self.write_signal_log(f"config {source}: applied w1={self.w1} n1={self.n1}")
+        self.write_debug_log(f"config {source}: applied w1={self.w1} n1={self.n1}")
 
     def maybe_reload_config(self, now=None, config_path=None):
         """Re-read config.yaml every 15 wall-clock minutes (minute 0/15/30/45
@@ -1045,7 +1193,7 @@ class S4003LiveTrade:
             if "isDebug" in cfg and not isinstance(cfg["isDebug"], bool):
                 raise ValueError("isDebug must be boolean")
         except Exception as e:
-            self.write_signal_log(f"config reload ERROR (kept last good values): [{e}]")
+            self.write_debug_log(f"config reload ERROR (kept last good values): [{e}]")
             return
 
         for k, v in cfg.items():
@@ -1055,24 +1203,24 @@ class S4003LiveTrade:
                 continue
             if k in self._startup_cfg and self._startup_cfg[k] != v:
                 self._reload_warned_keys.add(k)
-                self.write_signal_log(
+                self.write_debug_log(
                     f"config reload: {k} changed ({self._startup_cfg[k]} -> {v}); "
                     f"restart required to apply - keeping startup value")
             elif k not in self._startup_cfg:
                 self._reload_warned_keys.add(k)
-                self.write_signal_log(
+                self.write_debug_log(
                     f"config reload: new key {k}={v}; restart required to apply - ignoring")
 
         if bool(cfg.get("isDebug", self.is_debug)) != self.is_debug:
             self.is_debug = bool(cfg["isDebug"])
-            self.write_signal_log(f"config reload: isDebug={self.is_debug}")
+            self.write_debug_log(f"config reload: isDebug={self.is_debug}")
         if gate != self.gate_take:
             self.gate_take = gate
-            self.write_signal_log(f"config reload: gateTake={gate}")
+            self.write_debug_log(f"config reload: gateTake={gate}")
         if (w1, n1) != (self.w1, self.n1):
             if self.position != 0:
                 self._pending_w1n1 = (w1, n1)
-                self.write_signal_log(
+                self.write_debug_log(
                     f"config reload: w1/n1=({w1}, {n1}) stored as pending; "
                     f"applies when the engine is flat (open-position deferral)")
             else:
@@ -1100,16 +1248,158 @@ class S4003LiveTrade:
         try:
             return {int(t.order.orderId) for t in trades_fn()}
         except Exception as e:
-            self.write_signal_log(f"order-id snapshot ERROR. [{e}]")
+            self.write_debug_log(f"order-id snapshot ERROR. [{e}]")
             return set()
 
-    def _register_new_orders(self, before):
+    def _order_signal_and_quantity(self, trade, legs):
+        order = trade.order
+        legs = list(legs or [])
+        parent_id = getattr(order, "parentId", 0) or 0
+        if parent_id and "BUY" in legs:
+            signal_name = "SELL"
+        elif parent_id and "SHORT" in legs:
+            signal_name = "COVER"
+        elif "BUY" in legs:
+            signal_name = "BUY"
+        elif "SHORT" in legs:
+            signal_name = "SHORT"
+        elif legs:
+            signal_name = legs[0]
+        else:
+            signal_name = "BUY" if str(getattr(order, "action", "")).upper() == "BUY" else "SELL"
+
+        quantity = getattr(order, "totalQuantity", None)
+        if quantity is None:
+            quantity = getattr(getattr(trade, "orderStatus", None), "remaining", None)
+        try:
+            quantity = float(quantity)
+            if not math.isfinite(quantity) or quantity <= 0:
+                raise ValueError("invalid order quantity")
+        except (TypeError, ValueError):
+            quantity = float(self.position_size)
+        return signal_name, quantity
+
+    def _register_new_orders(self, before, legs=None):
         new_ids = self._current_order_ids() - before
+        trades_fn = getattr(self.ib, "trades", None)
+        try:
+            trades = list(trades_fn()) if callable(trades_fn) else []
+        except Exception as e:
+            self.write_debug_log(f"order registration snapshot ERROR. [{e}]")
+            trades = []
+        for trade in trades:
+            order_id = int(trade.order.orderId)
+            if order_id not in new_ids:
+                continue
+            signal_name, quantity = self._order_signal_and_quantity(trade, legs)
+            self.submitted_order_details[order_id] = {
+                "signalName": signal_name, "numContracts": quantity}
         self.submitted_order_ids.update(new_ids)
-        for order_id in new_ids:
+        for order_id in sorted(new_ids):
             for record in self.pending_executions.pop(order_id, []):
                 self._save_execution_record(record)
+            pending = self.pending_cancellations.pop(order_id, None)
+            if pending is not None:
+                trade, detected_at = pending
+                self.on_order_status(trade, detected_at=detected_at)
         return sorted(new_ids)
+
+    def _save_cancellation_record(self, trade, detected_at):
+        order_id = int(trade.order.orderId)
+        if order_id in self.handled_cancelled_order_ids:
+            return None
+        details = self.submitted_order_details.get(order_id)
+        if details is None:
+            signal_name, quantity = self._order_signal_and_quantity(trade, None)
+        else:
+            signal_name = details["signalName"]
+            quantity = details["numContracts"]
+        status = str(getattr(trade.orderStatus, "status", ""))
+        self.write_signal_log(
+            signal_name, "CANCELLED_ORDER", date_time=detected_at,
+            num_contracts=quantity, order_id=order_id)
+        self.handled_cancelled_order_ids.add(order_id)
+        self.logged_cancelled_order_ids.add(order_id)
+        record = {
+            "orderId": order_id, "signalName": signal_name,
+            "numContracts": quantity, "status": status}
+        self.write_debug_log(
+            f"CANCELLED_ORDER logged. orderId=[{order_id}] status=[{status}] "
+            f"signalName=[{signal_name}] numContracts=[{quantity}]")
+        return record
+
+    def on_order_status(self, trade, detected_at=None):
+        order = getattr(trade, "order", None)
+        order_status = getattr(trade, "orderStatus", None)
+        if order is None or order_status is None:
+            return None
+        try:
+            order_id = int(order.orderId)
+        except (TypeError, ValueError, AttributeError):
+            return None
+        if order_id in self.handled_cancelled_order_ids:
+            return None
+        contract = getattr(trade, "contract", None)
+        ticker = str(getattr(contract, "symbol", ""))
+        if ticker and ticker != self.symbol:
+            return None
+        status = str(getattr(order_status, "status", ""))
+        if status not in ("Cancelled", "ApiCancelled", "Inactive"):
+            return None
+
+        detected_at = detected_at or datetime.now(ET)
+        if order_id not in self.submitted_order_ids:
+            self.pending_cancellations[order_id] = (trade, detected_at)
+            self.write_verbose_debug_log(
+                f"cancellation deferred until order registration. orderId=[{order_id}] "
+                f"status=[{status}]")
+            return None
+
+        try:
+            filled = float(getattr(order_status, "filled", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            filled = 0.0
+        has_fills = bool(list(getattr(trade, "fills", None) or []))
+        if filled > 0 or has_fills:
+            self.handled_cancelled_order_ids.add(order_id)
+            self.write_debug_log(
+                f"cancelled order had fill(s); CANCELLED_ORDER not written. "
+                f"orderId=[{order_id}] status=[{status}] filled=[{filled}]")
+            return None
+        return self._save_cancellation_record(trade, detected_at)
+
+    def _reconcile_order_statuses(self):
+        if self.ib is None:
+            return []
+        trades_fn = getattr(self.ib, "trades", None)
+        if not callable(trades_fn):
+            return []
+        records = []
+        try:
+            for trade in list(trades_fn()):
+                record = self.on_order_status(trade)
+                if record is not None:
+                    records.append(record)
+        except Exception as e:
+            self.write_debug_log(f"order-status reconciliation ERROR. [{e}]")
+        return records
+
+    def _reconcile_executions(self):
+        if self.ib is None:
+            return []
+        trades_fn = getattr(self.ib, "trades", None)
+        if not callable(trades_fn):
+            return []
+        records = []
+        try:
+            for trade in list(trades_fn()):
+                for fill in list(getattr(trade, "fills", None) or []):
+                    record = self.on_exec_details(trade, fill)
+                    if record is not None:
+                        records.append(record)
+        except Exception as e:
+            self.write_debug_log(f"execution reconciliation ERROR. [{e}]")
+        return records
 
     # ------------------------------------------------------------------
     # order dispatch (gated by liveTrade)
@@ -1119,6 +1409,7 @@ class S4003LiveTrade:
         pos_before = self.position
         mode = "LIVE" if self.live_trade else "OBSERVE(liveTrade=false)"
         order_params = {
+            "autoTrade": type(self.ib).__name__ if self.ib is not None else None,
             "contract": str(getattr(self.contract, "localSymbol", self.contract)),
             "buy": buy, "sell": sell, "short": short, "cover": cover,
             "limitPrice": float(limit_price),
@@ -1144,6 +1435,8 @@ class S4003LiveTrade:
         }
         self._last_engine_event = event
         rs = 0
+        legs = ([name for name, enabled in (("COVER", cover), ("SELL", sell),
+                                            ("BUY", buy), ("SHORT", short)) if enabled])
         before_order_ids = self._current_order_ids() if self.live_trade else set()
         if self.live_trade:
             # only place orders when explicitly enabled in config
@@ -1159,17 +1452,30 @@ class S4003LiveTrade:
                     port=self.trade_port, host=self.trade_host,
                     client_id=self.client_id))
             except Exception as e:  # never let a broker error kill the stream
-                self.write_signal_log(f"doTrade0 ERROR. [{e}]")
+                self.write_debug_log(f"doTrade0 ERROR. [{e}]")
                 rs = -1
             finally:
-                action["order_ids"] = self._register_new_orders(before_order_ids)
+                action["order_ids"] = self._register_new_orders(before_order_ids, legs)
+                self._reconcile_executions()
+                self._reconcile_order_statuses()
         action["doTrade0_rs"] = rs if self.live_trade else "SKIPPED"
-        self.write_signal_log(
-            f"{event};bar=[{bar_dt}];pos={pos_before}->{new_pos};"
-            f"buy={buy};sell={sell};short={short};cover={cover};"
-            f"limit={limit_price:.2f};stop={stop_loss:.2f};profit={profit_take:.2f};"
-            f"mode={mode};doTrade0=[{action['doTrade0_rs']}];"
-            f"orderIds={action['order_ids']}")
+        completed_at = datetime.now(ET)
+        if self.live_trade:
+            placed_order_id = action["order_ids"][0] if action["order_ids"] else None
+            for signal_name in legs:
+                is_entry = signal_name in ("BUY", "SHORT")
+                self.write_signal_log(
+                    signal_name, "PLACE_ORDER", date_time=completed_at,
+                    limit_price=limit_price,
+                    stop_loss_price=stop_loss if is_entry else 0.0,
+                    profit_take_price=profit_take if is_entry else 0.0,
+                    num_contracts=self.position_size, return_code=rs,
+                    order_id=placed_order_id)
+        self.write_debug_log(
+            f"order event=[{event}];bar=[{bar_dt}];pos={pos_before}->{new_pos};"
+            f"mode={mode};arguments={json.dumps(order_params, sort_keys=True, default=str)};"
+            f"doTrade0Result={json.dumps(action['doTrade0_rs'], default=str)};"
+            f"orderIds={json.dumps(action['order_ids'])}")
         # strategy-side position tracking (stop/profit exits are handled by the
         # broker-side bracket children; nbar/force exits are handled above)
         self.position = new_pos
@@ -1177,24 +1483,38 @@ class S4003LiveTrade:
 
     def _save_execution_record(self, record):
         exec_id = record["execId"]
+        if exec_id not in self.logged_execution_ids:
+            execution_time = pd.Timestamp(record["executionTimeUtc"]).tz_localize("UTC")
+            commission = record.get("commission")
+            self.write_signal_log(
+                "BUY" if record["side"] == "BOT" else "SELL", "FILL_ORDER",
+                date_time=execution_time, num_contracts=record["quantity"],
+                fill_price=record["price"], commission=commission,
+                order_id=record["orderId"], exec_id=exec_id)
+            self.logged_execution_ids.add(exec_id)
+            if commission is None:
+                self.write_debug_log(
+                    f"commission report unavailable. execId=[{exec_id}] "
+                    "FILL_ORDER commission left blank")
         if exec_id in self.saved_execution_ids:
             return 0
         try:
             saved = self.save_execution_fn(
                 record, tableName=self.execution_table_name)
         except Exception as e:
-            self.write_signal_log(f"execution DB save ERROR. execId=[{exec_id}] [{e}]")
+            self.write_debug_log(f"execution DB save ERROR. execId=[{exec_id}] [{e}]")
             return 0
         self.saved_execution_ids.add(exec_id)
-        self.write_signal_log(
+        self.write_debug_log(
             f"execution saved. execId=[{exec_id}] orderId=[{record['orderId']}] "
             f"{record['side']} {record['quantity']} {record['ticker']} "
             f"@ {record['price']} utc=[{record['executionTimeUtc']}]")
-        self.write_debug_log(f"execution={json.dumps(record, sort_keys=True, default=str)}")
+        self.write_verbose_debug_log(
+            f"execution={json.dumps(record, sort_keys=True, default=str)}")
         return saved
 
     def on_exec_details(self, trade, fill):
-        """Persist an IB fill after its order is associated with this trader."""
+        """Log and persist an IB fill after its order is associated with this trader."""
         execution = getattr(fill, "execution", None)
         if execution is None:
             return None
@@ -1222,6 +1542,15 @@ class S4003LiveTrade:
         price = getattr(fill, "price", None)
         if price is None:
             price = getattr(execution, "price", 0)
+        commission_report = getattr(fill, "commissionReport", None)
+        commission = getattr(commission_report, "commission", None)
+        if commission is not None:
+            try:
+                commission = float(commission)
+                if not math.isfinite(commission) or abs(commission) >= 1e100:
+                    commission = None
+            except (TypeError, ValueError):
+                commission = None
         record = {
             "strategy": "S4003",
             "ticker": ticker,
@@ -1231,12 +1560,16 @@ class S4003LiveTrade:
             "side": str(getattr(execution, "side", "")),
             "quantity": float(quantity),
             "price": float(price),
+            "commission": commission,
             "exchangeName": str(getattr(execution, "exchange", "")),
             "account": str(getattr(execution, "acctNumber", "")),
         }
         if order_id not in self.submitted_order_ids:
-            self.pending_executions.setdefault(order_id, []).append(record)
-            self.write_debug_log(
+            pending = self.pending_executions.setdefault(order_id, [])
+            if any(item["execId"] == exec_id for item in pending):
+                return None
+            pending.append(record)
+            self.write_verbose_debug_log(
                 f"execution deferred until order registration. execId=[{exec_id}] "
                 f"orderId=[{order_id}]")
             return record
@@ -1256,7 +1589,6 @@ class S4003LiveTrade:
                 self.ib.disconnect()
             except Exception:
                 pass
-        self.write_signal_log("stopped.")
         self.write_debug_log("stopped.")
 
 
