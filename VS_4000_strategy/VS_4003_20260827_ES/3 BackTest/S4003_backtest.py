@@ -27,7 +27,7 @@ import os
 import sys
 import warnings
 from concurrent.futures import ProcessPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -52,7 +52,8 @@ for _p in (str(_STRATEGY_DIR), str(_FEATURES_DIR)):
         sys.path.insert(0, _p)
 
 from S4003_strategy import strategyS4003, loadStrategyConfig  # noqa: E402
-from F6006_GeneralFeature_2_glm import ESFeatureEngineer       # noqa: E402
+from F6006_GeneralFeature_2_glm import (  # noqa: E402
+    ESFeatureEngineer, FEATURE_ENGINEERING_VERSION)
 
 try:
     from sklearn.metrics import roc_auc_score
@@ -916,6 +917,15 @@ class DailyStopEnhancer:
         out_dir = out_dir or self.out_dir
         os.makedirs(out_dir, exist_ok=True)
         b = self.best_params
+        model_metadata = {
+            'symbol': self.ticker,
+            'timeFrame': str((self.strategy_cfg or {}).get('timeFrame', '1min')),
+            'trainingStart': self.df.index[0].isoformat(),
+            'trainingEnd': self.df.index[-1].isoformat(),
+            'createdAt': datetime.now(timezone.utc).isoformat(),
+            'entryPriceMode': strategyS4003.entry_price_mode,
+            'featureVersion': FEATURE_ENGINEERING_VERSION,
+        }
         rows = []
 
         def add(section, metric, value):
@@ -928,6 +938,8 @@ class DailyStopEnhancer:
                 add(name, k, v)
         for metric, value in self._target_report():
             add('targets', metric, value)
+        for metric, value in model_metadata.items():
+            add('model', metric, value)
         add('model', 'best_w1_take_profit_mult', b['w1'])
         add('model', 'best_n1_nbar_stop', b['n1'])
         add('model', 'best_e1_entry_offset_divisor', b['e1'])
@@ -958,6 +970,7 @@ class DailyStopEnhancer:
         self.importance.to_csv(imp_path, index=False)
 
         payload = {
+            **model_metadata,
             'model': self.final_model,
             'feature_names': list(self.X.columns),
             'feature_importance': self.importance,

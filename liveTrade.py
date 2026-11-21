@@ -1,12 +1,13 @@
 """
 liveTrade.py
 ============
-Wrapper for live trade mode (TASKS.md T7.6).
+Wrapper for live trade mode (TASKS.md T7.6/T8.3).
 
 CLI arguments: --strategy <id>  (e.g. S4003)
 Runs the live trade file with folder prefix <id> under VS_4000_strategy.
-E.g. `python liveTrade.py --strategy S4003` runs
-`VS_4000_strategy/VS_4003_20260827_ES/6 liveTrade/S4003_live.py`.
+For S4003, `python liveTrade.py --strategy S4003` explicitly runs
+`VS_4000_strategy/VS_4003_20260827_ES/6 liveTrade/S4003_liveRF.py`; a missing RF
+file is an error and never falls back to the pure-AFL base program.
 
 Any extra arguments are forwarded to the strategy live trade program.
 """
@@ -31,7 +32,7 @@ def normalizeStrategyId(raw):
 
 
 def findStrategyProgram(strategy_id):
-    """Locate <strategy_id>_live.py under VS_4000_strategy/VS_<num>_*/."""
+    """Locate the strategy's live program, with explicit S4003 RF dispatch."""
     sid = normalizeStrategyId(strategy_id)
     num = sid[1:]
     candidates = sorted(STRATEGY_ROOT.glob(f"VS_{num}_*"))
@@ -43,6 +44,13 @@ def findStrategyProgram(strategy_id):
             f"available: {available}")
     strategy_dir = candidates[0]
     mode_dir = strategy_dir / MODE_FOLDER
+    if sid == "S4003":
+        rf_program = mode_dir / f"{sid}_liveRF.py"
+        if rf_program.exists():
+            return rf_program
+        raise FileNotFoundError(
+            f"required RF live trade program {rf_program} not found; "
+            "the base S4003_live.py program will not be used as a fallback")
     exact = mode_dir / f"{sid}{FILE_SUFFIX}"
     if exact.exists():
         return exact

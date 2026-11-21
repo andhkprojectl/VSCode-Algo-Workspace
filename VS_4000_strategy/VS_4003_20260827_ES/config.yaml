@@ -70,8 +70,8 @@ WalkForward Test:
 Backtest Test:
   symbolName: ES
   tableName: ticker1Min
-  startDate: '2026-10-01 00:00:00'                 # empty = use DB min datetime for the ticker
-  endDate: '2026-11-13 23:59:59'   # empty = use DB max datetime for the ticker
+  startDate: '2026-06-01 00:00:00'                 # empty = use DB min datetime for the ticker
+  endDate: '2026-11-30 23:59:59'   # empty = use DB max datetime for the ticker
   initCapital: 80000.0
   commissionPerTrade: 14.50
   positionSize: 1
@@ -139,6 +139,7 @@ Live Trade:
   w1: 1.5                       # profit take weight -> strategyS4003.profit_mult
   n1: 10                       # max open position period (bars) -> strategyS4003.stop_period1
   gateTake: true                # FR-6 daily SOP: copy the walkforward blank-OOS row's `taken` flag; false = suppress new BUY/SHORT entries today (exits/brackets unaffected)
+  acceptedDataGaps: []          # optional exchange-halt intervals excluded from reconnect validation; list of {start, end} ET-naive, inclusive
   lookbackBars: 3000            # rolling warm-up window per evaluation (~2 trading days of 1-min bars)
   # FR-6 init gap backfill (ingest.py logic: ibMarketData.getAllTypesTicketDataWithTimeFromIB)
   isConFuture: true             # continuous future; false = specific contract (futureExpireDate)
@@ -154,6 +155,7 @@ Live Trade:
   maxNumTickSize4BuyShortSlippage: 4
   maxNumTickSize4StpLmtOrderSlippage: 4
   outputFolder: C:/Project/ProjectLife/VSCode Algo Workspace DataFile/VS_4003_20260827_ES/liveTrade
+  rfModelPath: C:/Project/ProjectLife/VSCode Algo Workspace DataFile/VS_4003_20260827_ES/liveTrade/S4003_liveRF_active_model.pkl  # T8.2: operator-promoted active model for S4003_liveRF.py; not used by base live
   orderTimeoutSec: 300          # timeout time of order pass to IB API is 30 seconds
   cmeOpenTime: "09:30"      # Monday session open, ET
   cmeCloseTime: "17:00"     # Friday session close, ET

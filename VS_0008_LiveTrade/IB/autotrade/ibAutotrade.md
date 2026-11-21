@@ -104,6 +104,14 @@ def doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price,
 | `connect_retries` / `connect_sleep_sec` | keyword-only | Retry attempts (default 3) and seconds between them (default 2) |
 | `orderTimeoutSec` | keyword-only | Seconds after parent placement until the entry parent GTD expires (default 300); calculated immediately before each bracket placement and serialized in IB's UTC format; bracket children stay GTC regardless |
 
+### Callback-context guard
+
+`doTrade0` calls `assert_order_dispatch_allowed()` before creating a connection or
+submitting any order. When invoked under `ib_callback_context()`, it raises an
+actionable `RuntimeError`; S4003 callbacks therefore enqueue frozen requests and
+call `doTrade0` only from the main IB event loop after callback return. This also
+covers reversal paths that cancel old brackets and then call `IB.sleep()`.
+
 ### Return value
 
 | Value | Meaning |

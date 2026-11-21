@@ -115,6 +115,9 @@ def _pct_rank_last(x) -> float:
 # ===========================================================================
 # Feature engineer
 # ===========================================================================
+FEATURE_ENGINEERING_VERSION = "S0001_v2"
+
+
 class ESFeatureEngineer:
     """
     Feature engineering for 1-minute ES futures.

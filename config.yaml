@@ -12,7 +12,7 @@ Ingest:
   port: 4002                  # IB Gateway paper; 7497 = TWS paper, 4001/7496 = live
   # port: 7497                  # IB Gateway paper; 7497 = TWS paper, 4001/7496 = live
   symbolName: ES              # S&P e-mini future continuous contract
-  startDate: "20261030"       # YYYYMMDD
+  startDate: "20261110"       # YYYYMMDD
   startTime: "0000"           # HHMM
   endDate: "20261130"         # YYYYMMDD
   endTime: "2359"             # HHMM

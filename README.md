@@ -70,39 +70,62 @@ Both run the programs in `5 OtherTest/`, read parameters from sections
 `LookAhead Test` / `MonteCarlo Test`, use MariaDB `ticker1Min`, and write html
 reports to the strategy's `lookAheadTestResult` / `monteCarloResult` folders.
 
-### 5. Live trading
+### 5. Live trading (RF variant — implemented T8.2/T8.3; acceptance pending)
+
+Run S4003 with the RF wrapper:
 
 ```
 python liveTrade.py --strategy S4003
 ```
 
-Runs `VS_4000_strategy/VS_4003_20260827_ES/6 liveTrade/S4003_live.py`.
-Extra args are forwarded to the strategy live trade program.
+This command explicitly runs
+`VS_4000_strategy/VS_4003_20260827_ES/6 liveTrade/S4003_liveRF.py`, **rather than**
+`S4003_live.py`. Extra args are forwarded to the RF live program. If the RF file is
+absent, the wrapper raises an actionable error and never silently falls back to base.
+A valid operator-promoted model must exist at `Live Trade.rfModelPath` before the RF
+program can start.
 
-Loads six months of 1-min bars from MariaDB, backfills any gap from IB, then
-streams bars with `reqHistoricalData(keepUpToDate=True)`. Each new bar is
-evaluated with fixed `Live Trade` w1/n1/e1 parameters through the walk-forward
-engine. The configured FR-6 mode places market orders via `doTrade0` in
-`VS_0008_liveTrade/ibAutotrade.py`, reusing the streaming IB connection. Recent
-bars are upserted to MariaDB every 8 minutes, and actual IB fills are stored in
-`tradeExecution`.
+**Current status:** wrapper dispatch is implemented with 4 tests, and the RF program
+has 24 offline tests. Go-live acceptance remains pending. The RF program can also be
+run directly:
 
-Logs are written to the strategy's `liveTrade` output folder:
-`S4003_live_signals.log`, `S4003_doTrade0_debug.log`, and—when
-`Live Trade.isDebug: true`—`trade_debug.log` with per-new-bar OHLCV, signals,
-and complete order parameters/results.
+```
+python "VS_4000_strategy/VS_4003_20260827_ES/6 liveTrade/S4003_liveRF.py"
+```
+
+The existing pure-AFL base program remains available only through direct execution:
+
+```
+python "VS_4000_strategy/VS_4003_20260827_ES/6 liveTrade/S4003_live.py"
+```
+
+The RF variant loads the operator-promoted model once at startup. It reuses the base
+MariaDB/IB initialization and one-minute stream, but performs only
+completed-signal-bar feature generation and one RF probability inference for each
+eligible entry. The model bundle supplies w1/n1/e1, daily stops, and long/short
+thresholds. It does not run backtest search or training per bar. Orders use
+`doTrade0` through the existing IB connection; recent bars and actual fills are
+persisted as in base live.
+
+RF outputs in the strategy's `liveTrade` output folder are
+`S4003_liveRF_decisions.log`, `S4003_liveRF_signals.log`,
+`S4003_liveRF_debug.log`, and `S4003_liveRF_doTrade0_debug.log`.
 
 SAFETY: `Live Trade.liveTrade: false` = OBSERVE mode — signals are computed and
-logged but NO orders are placed. Flip to `true` only after backtest,
-walk-forward and other tests pass, and use paper ports before live ones.
+logged but NO orders are placed. RF startup validation must succeed before any
+order dispatch. Enable orders only after base and RF-specific acceptance checks,
+including OOS/look-ahead/risk review and paper validation, and use paper ports
+before live ones.
 
 ## Strategy id convention
 
 `--strategy <id>` (e.g. `S4003`, case-insensitive) selects the strategy folder
 `VS_4000_strategy/VS_<num>_*/` and the program `<id>_<mode>.py` inside the
 mode's subfolder (`3 BackTest`, `4 Walk Forward Test`, `5 OtherTest`,
-`6 liveTrade`).
-Currently available: `S4003` (ES 1-min intraday).
+`6 liveTrade`). Live S4003 is the implemented T8.3 exception: the wrapper explicitly
+selects `S4003_liveRF.py`, with no base fallback if that file is missing.
+Currently available: `S4003` (ES 1-min intraday). Its RF live variant and wrapper
+dispatch are implemented and offline-tested; go-live acceptance remains pending.
 
 ## Tests
 

@@ -50,9 +50,10 @@ Normal startup and runtime sequence:
    traded retroactively.
 
 7. on_bar_update() synchronizes every incoming bar into memory. When IB reports
-   a new bar, it immediately writes a hasNewBar event to trade_debug.log when
-   isDebug=true, then trims/deduplicates history, calls evaluate_latest_bar(),
-   and runs the periodic database flush gate.
+   a new bar, it writes a hasNewBar event to trade_debug.log when isDebug=true,
+   trims/deduplicates history and calls evaluate_latest_bar(). It only enqueues
+   order/cancellation work; DB flush, order dispatch, quote polling and position
+   waits run later in the main loop.
 
 8. evaluate_latest_bar() prepares at most lookbackBars rows with
    strategyS4003._prepare and runs _simulate_fast from S4003_walkforward.py.
@@ -70,14 +71,17 @@ Normal startup and runtime sequence:
    - The engine's final "eod" trade is interpreted as a position still open,
      not as a request to flatten that position.
 
-10. _take() builds and logs the complete order action. If liveTrade=true, it
-    calls doTrade0 on the existing IB connection. If liveTrade=false, the
-    program is in OBSERVE mode: it logs signals and tracks strategy state but
-    NEVER calls doTrade0.
+10. _take() snapshots all order arguments and state into a frozen OrderRequest.
+    Requests use a lock-protected queue, de-duplicate by strategy/bar/event and
+    retain liveRF model hash/fixed parameters when applicable. OBSERVE never
+    enqueues broker orders and NEVER calls doTrade0.
 
-11. main() keeps the ib_insync event loop alive with IB.sleep(1). It also calls
-    maybe_flush_db() once per loop. Ctrl+C exits the loop and stop() disconnects
-    IB.
+11. main() keeps the ib_insync event loop alive with IB.sleep(1), then calls
+    process_order_queue(), broker reconciliation when required, and
+    process_signal_log_queue(). Safety exits and Friday cancellation/flatten
+    requests have priority over new entries. doTrade0 runs only here on the
+    existing IB connection. Stale requests and entries with a pending parent are
+    discarded without a PLACE_ORDER record. maybe_flush_db() also runs here.
 
 Entry and exit price behavior:
 
@@ -89,56 +93,27 @@ Entry and exit price behavior:
   max3BarAtr14_1. Profit distance is w1 times the stop distance.
 - doTrade0 places entry brackets with stop and, when applicable, profit child
   orders. Reversal orders combine the exit and entry quantities as implemented
-  in ibAutotrade.py.
+  in ibAutotrade.py. Its callback guard rejects accidental direct submission
+  before connection or order placement.
 
-Signal transition behavior:
+Signal transition and failure behavior:
 
-- BUY occurs while SHORT is open:
-  _simulate_fast closes the short with reason "force" and opens a long on the
-  same bar. _reconcile() therefore emits event BUY+COVER with buy=1 and
-  cover=1. In LIVE mode, doTrade0's buy-and-cover branch cancels pending orders
-  for the symbol and submits one parent BUY order for 2 * positionSize: one
-  contract covers the short and one contract opens the long when positionSize=1.
-  It also attaches stop/profit child orders for the new positionSize long.
-  Strategy-side position changes from -1 to +1.
-
-- SHORT occurs while LONG is open:
-  _simulate_fast closes the long with reason "force" and opens a short on the
-  same bar. _reconcile() emits event SHORT+SELL with sell=1 and short=1. In
-  LIVE mode, doTrade0's short-and-sell branch cancels pending orders for the
-  symbol and submits one parent SELL order for 2 * positionSize: one contract
-  exits the long and one contract opens the short when positionSize=1. It also
-  attaches stop/profit child orders for the new positionSize short.
-  Strategy-side position changes from +1 to -1.
-
-- Stop/profit bracket exit and a new entry signal occur on the same bar:
-  _reconcile() logs the stop/profit close as handled by the existing broker
-  bracket and clears the old tracked position without sending a SELL/COVER exit
-  order. Because the broker is assumed to have already flattened the old side,
-  exit_leg is false and the new entry is dispatched immediately as a plain BUY
-  or SHORT, with a new stop/profit bracket. If IB has not yet reflected the
-  bracket fill, doTrade0's current-position check can reject/skip the plain
-  entry branch; S4003_live.py does not wait for that position update.
-
-- New entry is permitted on the following bar:
-  After any prior bar left the strategy flat (stop/profit via bracket, or an
-  explicit N-bar/force SELL/COVER), self.open_trade is None and self.position
-  is 0. A current-bar engine entry on the following bar is dispatched as plain
-  BUY or SHORT, with no SELL/COVER exit leg, and a new stop/profit bracket is
-  attached. Previously processed closed trades are ignored through
-  seen_closed, so the old exit is not ordered again.
-
-Important reversal/position caveat:
-
-- Reversal quantity is calculated as 2 * configured positionSize; it assumes
-  the broker's opposite-side position has the same magnitude as positionSize.
-  doTrade0 chooses its branch from the current IB position. If the broker is
-  already flat, a BUY+COVER/SHORT+SELL request can fall through to the plain
-  BUY/SHORT branch instead.
-- _take() updates strategy-side self.position to the intended new position even
-  if doTrade0 returns 0 or raises an error. The broker position is queried by
-  doTrade0 on each call, but S4003_live.py does not currently reconcile its
-  in-memory state back from actual fills.
+- BUY while SHORT and SHORT while LONG retain the existing one-call/two-leg
+  semantics and bracket prices. The main-loop request cancels old brackets and
+  submits one 2 * positionSize parent plus the new bracket. Cancellation followed
+  by IB.sleep() is valid only in this main-loop context.
+- A successful exit/reversal submission does not by itself prove the old exit
+  filled. The prior position/open trade remains last-known state and the request
+  is marked ORDER_AWAITING_EXIT_FILL. Actual executions and IB positions/open
+  orders are reconciled before the intended flat/reversed state is accepted.
+- doTrade0Result <= 0, an exception, missing new order IDs or another uncertain
+  result produces ORDER_SUBMISSION_MISMATCH. The intended position is not
+  blindly assigned, new entries are blocked with
+  ORDER_RECONCILIATION_REQUIRED, and the request is never automatically retried.
+  Broker reconciliation can clear the block only when actual IB state resolves
+  the request. An old-bracket cancellation without an exit fill stays unresolved.
+- Stop/profit exits remain broker-bracket business. Ghost-adopted historical
+  entries and stale/backfilled queued requests never dispatch orders.
 
 Database persistence:
 
@@ -475,7 +450,8 @@ All functions in this subsection are defined in:
 
 - main()
   Program entry point. Creates S4003LiveTrade, starts streaming, runs the
-  IB.sleep(1) loop and periodic flush gate, handles Ctrl+C, and calls stop().
+  IB.sleep(1) loop followed by order dispatch, position reconciliation, signal-log
+  draining and periodic flush, handles Ctrl+C, and calls stop().
 
 - loadLiveTradeConfig(config_path=None) -> dict
   Reads YAML and returns only the Live Trade section. Returns {} if the file
@@ -539,12 +515,13 @@ History loading, backfill, and persistence:
   Returns the previous completed minute as naive US/Eastern time. Used as the
   inclusive end boundary for gap backfill.
 
-- backfill_gap_from_ib(now=None)
-  Detects missing history after the last in-memory bar. Calls the injected or
-  default fetch_history_fn with the existing IB connection and the configured
-  symbol/contract parameters and period1=1. Filters the result to the requested
-  gap, calls save_df_fn(..., tableName=self.table_name, isOverride=True), merges
-  the bars into memory, trims history, and returns the merged bar count.
+- backfill_gap_from_ib(now=None, after_ts=None)
+  Detects missing history after after_ts, or after the latest in-memory bar when
+  omitted. Calls the injected or default fetch_history_fn with the existing IB
+  connection for completed bars through the previous minute, filters and
+  de-duplicates the result, persists it with save_df_fn(...,
+  tableName=self.table_name, isOverride=True), merges sorted unique bars into
+  memory, trims history, and returns the merged bar count.
 
 - _trim_rolling_history()
   Removes duplicate timestamps (keeping the last), sorts ascending, and drops
@@ -566,6 +543,42 @@ IB contract and streaming:
   to its current localSymbol and qualifies that Future. For other symbol types,
   builds/qualifies a SMART USD Stock. Returns the qualified contract.
 
+- _ensure_ib() / is_ib_connected()
+  Creates and wires the shared IB connection and event handlers once, then
+  reports its current socket state. Live mode additionally subscribes execution
+  and order-status events.
+
+- _connect_with_retry(reconnect=False)
+  Runs one 14-attempt connection/stream recovery sequence. Waits between
+  attempts 1-6 are 5, 5, 60, 60, 60 seconds; attempts 7-14 each have a
+  300-second preceding wait. The full delay sequence is 5, 5, 60, 60, 60,
+  300, 300, 300, 300, 300, 300, 300, 300 seconds. Failed keepUpToDate
+  subscriptions consume attempts. Success stops retrying immediately; failure
+  on attempt 14 stops the program with no attempt 15 or final wait and retains
+  the manual-flatten warning when a position is open.
+
+- _repair_reconnect_history(now=None)
+  Uses the outage's original last-bar boundary to backfill through the previous
+  completed minute before stream re-subscription. Validates expected market
+  minutes, chronological order and unique timestamps, excluding CME maintenance
+  and closed weekend periods. acceptedDataGaps is an optional list of inclusive
+  ET-naive {start, end} intervals for explicitly accepted exchange halts.
+  Returns True only when no required bars remain and logs repaired range/count.
+
+- maybe_repair_data_gap(now=None)
+  Retries an unresolved repair from the main event loop after 60 seconds, never
+  from inside an IB callback. Success clears the latched gap and logs
+  DATA_GAP_RECOVERED. Failure leaves DATA_GAP_BLOCKS_ENTRIES active and records
+  missing ranges. BUY/SHORT entries are blocked while exits, broker brackets,
+  Friday flatten and connection recovery continue.
+
+- recover_connection(reason=...)
+  Records the outage and last in-memory bar, invokes the same 14-attempt
+  sequence, repairs and validates before re-subscription, preserves strategy
+  and order state, and reconciles executions/order statuses. Backfilled
+  historical signals cannot dispatch orders. Rejected order placements are not
+  retried by this recovery policy.
+
 - start_stream()
   Loads initial DB history if needed, connects IB, builds the contract, sets up
   LIVE execution handling, backfills gaps, starts keepUpToDate 1-minute
@@ -573,18 +586,21 @@ IB contract and streaming:
   registers on_bar_update as the updateEvent callback.
 
 - on_bar_update(bars, has_new_bar)
-  IB callback that copies bars into the rolling DataFrame. On a new bar only,
-  it trims history, evaluates the strategy, and checks the DB flush timer.
+  Guarded IB callback that copies bars into the rolling DataFrame. On a new bar,
+  it trims history, evaluates the strategy and enqueues requests. It never calls
+  doTrade0, IB.sleep, blocking quote/order waits, or the periodic DB flush.
 
 Signal evaluation and order-state reconciliation:
 
 - evaluate_latest_bar()
   Deduplicates evaluation by bar timestamp and enforces MIN_BARS. Calls
-  prepare_fn on the latest lookbackBars rows, applies the daily gateTake
-  entry mask, masks entry signals before trade_start_ts, and calls
-  _simulate_fast with OHLC, ATR, signal, date, cost, contract, capital, and
-  fixed w1/n1/e1 inputs. Passes the resulting trades to _reconcile(), writes
-  debug details, and returns the order action or None.
+  prepare_fn on the latest lookbackBars rows, applies daily gateTake, session
+  and DATA_GAP_BLOCKS_ENTRIES masks, masks entry signals before trade_start_ts,
+  and calls the configured engine. A data gap suppresses only entries from the
+  outage boundary onward, preserving earlier positions and their normal exits.
+  Passes the resulting trades to _reconcile(), writes debug details, and
+  returns the order action or None. Historical backfilled entries are
+  ghost-adopted without order dispatch rather than traded late.
 
 - _reconcile(sig, trades, cur_dt)
   Diffs current engine trades against self.open_trade and self.seen_closed.
@@ -622,15 +638,31 @@ Order dispatch and order/fill tracking:
   execId and orderId de-duplication prevent duplicate records.
 
 - _take(event, bar_dt, *, buy, sell, short, cover, limit_price, stop_loss,
-        profit_take, new_pos)
-  Builds the action and complete doTrade0 parameter set. In LIVE mode it calls
-  do_trade_fn with the existing IB connection, registers/reconciles orders,
-  fills and cancellations, and writes PLACE_ORDER after the call for return
-  codes 1, 0, and -1. Each placement row obtains its own bid/ask snapshot after
-  all requested bracket orders have been submitted. A reversal writes exit then
-  entry records with positionSize per leg. Full arguments/results/order IDs go
-  to trade_debug.log. OBSERVE mode records doTrade0 as SKIPPED only in debug
-  output and writes no signal CSV row.
+        profit_take, new_pos, open_trade_after=...)
+  Builds the complete argument snapshot and enqueues a frozen OrderRequest in
+  LIVE mode. OBSERVE records doTrade0 as SKIPPED and writes no signal CSV row.
+
+- _enqueue_order_request() / _pop_order_request() / process_order_queue()
+  Maintain the lock-protected, strategy/bar/event-de-duplicated queue. Main-loop
+  processing is single-flight, selects priority-0 exits/Friday work before
+  entries, and rejects stale requests or entries with a pending parent.
+
+- _dispatch_order_request()
+  Runs doTrade0 outside callback context on the existing IB connection, registers
+  and reconciles orders/fills/cancellations, then writes placement records. A
+  reversal writes exit then entry records with positionSize per leg. Full frozen
+  arguments, model identity/parameters, results and order IDs go to the debug log.
+
+- _handle_order_failure() / _reconcile_position_state()
+  Preserve last-known state on failure/uncertainty, block entries and reconcile
+  actual IB positions, pending parents and executions without automatic retry.
+  Exit/reversal requests remain unresolved until actual broker evidence supports
+  the intended state. ORDER_SUBMISSION_MISMATCH, ORDER_AWAITING_EXIT_FILL,
+  ORDER_RECONCILIATION_REQUIRED and ORDER_RECONCILED are operational log events.
+
+- process_signal_log_queue()
+  Drains callback-created placement/fill/cancellation work in the main loop.
+  Only this path performs bounded reqMktData polling and IB.sleep() quote waits.
 
 - on_order_status(trade, detected_at=None) / _save_cancellation_record(...)
   IB orderStatusEvent callback for Cancelled, ApiCancelled and Inactive. Holds
@@ -777,8 +809,9 @@ Order dispatch and order/fill tracking:
     optional profit-taking child orders. Returns 1 if an order action was placed,
     otherwise 0. It uses AutoTrade helpers and order helpers in the same file.
   Called from:
-    S4003LiveTrade._take(), only when liveTrade=true. self.ib is passed as
-    auto_trade, so the existing streaming IB connection is reused.
+    S4003LiveTrade._dispatch_order_request(), only in the LIVE main loop.
+    self.ib is passed as auto_trade, so the existing streaming IB connection is
+    reused. Callback-context calls fail before connection or order submission.
 
 
 3.3 Main third-party functions/APIs used directly

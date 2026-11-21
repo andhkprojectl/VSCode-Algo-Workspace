@@ -25,7 +25,8 @@ VSCode Algo Workspace/
 ├── walkforward.py                      
 ├── lookAhead.py                        
 ├── monteCarlo.py                       
-├── liveTrade.py                        
+├── liveTrade.py                        # CLI wrapper (implemented T8.3): explicitly maps S4003 to S4003_liveRF.py with an actionable missing-RF-file error and no base fallback; base S4003_live.py remains directly runnable
+├── test_liveTrade.py                   # 4 wrapper tests: S4003 RF selection, missing-RF no-fallback error, unrelated strategy regression, main argv/subprocess forwarding
 ├── VS_0001_docs
 │   ├── PRD.md
 │   ├── ARCHITECTURE.md
@@ -124,16 +125,18 @@ VSCode Algo Workspace/
 │   │   ├── 2 Strategy
 │   │   │   └── S4003_strategy.py             # strategy class strategyS4003 + loadStrategyConfig (TASKS.md T1.1)
 │   │   ├── 3 BackTest
-│   │   │   └── S4003_backtest.py             # backtest: RF gate + daily stops (TASKS.md T2.2)
+│   │   │   └── S4003_backtest.py             # offline two-phase search + RF trainer; model bundle now includes symbol/timeframe/training window/createdAt/entryPriceMode/featureVersion for liveRF (TASKS.md T2.2/T8.2)
 │   │   ├── 4 Walk Forward Test
 │   │   │   └── S4003_walkforward.py          # rolling IIS/OOS walk-forward with OOS-day gate, speed-optimized engine path (_simulate_fast + warm-up truncation) (TASKS.md T2.1)
 │   │   ├── 5 OtherTest
 │   │   │   ├── S4003_lookAhead.py            # look-ahead bias test, verdict CLEAN (TASKS.md T3.1)
 │   │   │   └── S4003_monteCarlo.py           # Monte Carlo over trade P&L, percentile html (TASKS.md T3.2)
 │   │   ├── 6 liveTrade
-│   │   │   ├── S4003_live.py                 # live loop: 6-month MariaDB init + IB gap backfill; keepUpToDate bars -> fixed-parameter _simulate_fast -> market doTrade0 on the same IB connection; 8-min bar flush; 16-column PLACE_ORDER/FILL_ORDER/CANCELLED_ORDER CSV signal log with reqMktData bid/ask snapshots and orderStatusEvent cancellation detection, always-on operational debug log + isDebug verbose diagnostics, actual fills -> tradeExecution; 15-min config reload (w1/n1/gateTake/isDebug) + week-open gate + Friday flatten; six-attempt IB startup/reconnect policy (5/5/60/60/60-second waits), stream re-subscription without reconnect gap backfill (TASKS.md T4.1/T4.4/T4.7/T4.8/T8.1)
-│   │   │   ├── test_S4003_live.py            # offline tests: market order mapping, OBSERVE gate, 16-column CSV placement/fill/cancellation logging with bid/ask capture and legacy rotation, debug logs, DB replay, gap backfill, DB flush, execution-event persistence/dedup, order-status cancellation/reconnect handling, config reload, session gates, IB startup/reconnect retries and stream recovery
-│   │   │   └── L4003_1_randomForest_glm.txt  # SUPERSEDED tombstone: RF gate is backtest-only research (PRD FR-3/FR-6); live loads no RF model
+│   │   │   ├── S4003_live.py                 # live loop: 6-month MariaDB init + IB gap backfill; keepUpToDate bars -> fixed-parameter _simulate_fast -> immutable order queue -> main-loop doTrade0 on the same IB connection; callback-order guard, failure-safe broker position/order/execution reconciliation and no automatic retry; 8-min bar flush; 16-column PLACE_ORDER/FILL_ORDER/CANCELLED_ORDER CSV with main-loop reqMktData snapshots; config reload, session gates, Friday flatten, 14-attempt reconnect and data-gap repair; T8.6 offline-tested with paper reversal validation pending (TASKS.md T4.1/T4.4/T4.7/T4.8/T4.11/T4.12/T4.13/T8.1/T8.4/T8.5/T8.6)
+│   │   │   ├── test_S4003_live.py            # 79 offline tests: order mapping/OBSERVE, 16-column logs/quotes/cancellations, debug/DB/reconnect/data-gap coverage, plus T8.6 immutable callback queue, both reversals, cancellation+IB.sleep, dedup/priority, stale/pending suppression, failure-safe reconciliation and no retry
+│   │   │   ├── S4003_liveRF.py               # IMPLEMENTED T8.2 code; go-live acceptance pending: subclass of base live with startup-validated rfModelPath bundle + SHA-256, completed-signal-bar S0001 inference only, persistent RF vetoes, simulate_with_daily_stops, separate decision/signal/debug/doTrade0 logs, queued non-nested quote capture, model-owned w1/n1/e1 and gateTake/isDebug-only reload (PRD FR-6A)
+│   │   │   ├── test_S4003_liveRF.py          # 29 offline tests: model validation/hash/joblib, feature alignment/order, thresholds, frozen replay, persistent vetoes, RF_UNAVAILABLE, daily stops, config ownership, queued quotes/order model snapshots, real feature latency, trainer metadata, retry and reconnect/data-gap preservation
+│   │   │   └── L4003_1_randomForest_glm.txt  # SUPERSEDED tombstone for base live only: S4003_live.py loads no RF model; separate liveRF inference is implemented under PRD FR-6A/T8.2 with go-live acceptance still pending
 │   │   └── config.yaml                       # local strategy configuration (TASKS.md T0.1)
 │   └── VS_4004_20260204_NVDA           # NVDA intraday strategy family
 │       ├── 1 Prelimary Test
@@ -179,7 +182,9 @@ VSCode Algo Workspace/
 - Walk-forward: `walkforward.py`, see TASKS.md Phase T7.3
 - Other Test (Look Ahead): `lookAhead.py`, see TASKS.md Phase T7.4
 - Other Test (MonteCarlo): `monteCarlo.py`, see TASKS.md Phase T7.5 
-- live trade: `liveTrade.py`, see TASKS.md Phase T7.6
+- live trade RF wrapper (implemented T8.3; go-live acceptance pending): `python liveTrade.py --strategy S4003` explicitly selects `S4003_liveRF.py` rather than `S4003_live.py`, with an actionable missing-file error and no base fallback; model comes from `Live Trade.rfModelPath` after daily offline training/manual promotion (PRD FR-6A)
+- live trade RF direct (implemented T8.2): `python "VS_4000_strategy/VS_4003_20260827_ES/6 liveTrade/S4003_liveRF.py"`; requires the same validated operator-promoted model
+- base live trade (existing pure-AFL direct command only): `python "VS_4000_strategy/VS_4003_20260827_ES/6 liveTrade/S4003_live.py"`; the S4003 wrapper no longer selects base after T8.3
 
                
 

@@ -56,6 +56,60 @@ class TradeStub:
         return 1
 
 
+class QueueIBStub:
+    def __init__(self):
+        self.order_trades = []
+        self.broker_quantity = 0.0
+        self.in_callback = False
+        self.sleep_calls = []
+        self.cancelled = []
+
+    def trades(self):
+        return list(self.order_trades)
+
+    def openTrades(self):
+        return [trade for trade in self.order_trades
+                if trade.orderStatus.status in (
+                    "PreSubmitted", "Submitted", "PendingSubmit", "ApiPending")]
+
+    def positions(self):
+        return [SimpleNamespace(
+            contract=SimpleNamespace(symbol="ES"), position=self.broker_quantity)]
+
+    def cancelOrder(self, order):
+        self.cancelled.append(order.orderId)
+
+    def sleep(self, seconds):
+        assert not self.in_callback
+        self.sleep_calls.append(seconds)
+
+
+class QueueOrderStub(TradeStub):
+    def __init__(self, ib):
+        super().__init__()
+        self.ib = ib
+
+    def __call__(self, auto_trade, contract, buy, sell, short, cover, *args, **kwargs):
+        assert not self.ib.in_callback
+        result = super().__call__(auto_trade, contract, buy, sell, short, cover,
+                                  *args, **kwargs)
+        order_id = len(self.ib.order_trades) + 42
+        action = "BUY" if buy or cover else "SELL"
+        self.ib.order_trades.append(SimpleNamespace(
+            contract=SimpleNamespace(symbol="ES"),
+            order=SimpleNamespace(
+                orderId=order_id, action=action, totalQuantity=1, parentId=0),
+            orderStatus=SimpleNamespace(status="Filled", filled=1, remaining=0),
+            fills=[]))
+        if buy:
+            self.ib.broker_quantity = 1.0
+        elif short:
+            self.ib.broker_quantity = -1.0
+        elif sell or cover:
+            self.ib.broker_quantity = 0.0
+        return result
+
+
 def make_config(tmp_path, live_trade):
     return {
         "symbolName": "ES", "futureExchange": "CME", "tableName": "ticker1Min",
@@ -99,9 +153,14 @@ def flat_df(n=400, start="2025-08-01 09:00"):
 
 
 def feed(trader, df, upto):
-    """Replay bars 0..upto: appending bar k makes bar k-1 the last closed one."""
+    """Replay one callback, then drain orders as the main event loop does."""
     trader.bars_df = df.iloc[: upto + 1].copy()
-    return trader.evaluate_latest_bar()
+    action = trader.evaluate_latest_bar()
+    trader.process_order_queue()
+    if action is not None and trader.last_order_action is not None:
+        action["doTrade0_rs"] = trader.last_order_action["doTrade0_rs"]
+        action["order_ids"] = trader.last_order_action["order_ids"]
+    return action
 
 
 def signal_rows(tmp_path):
@@ -110,10 +169,15 @@ def signal_rows(tmp_path):
 
 
 def take_order(trader, event="BUY", buy=1, sell=0, short=0, cover=0):
-    return trader._take(
+    action = trader._take(
         event, pd.Timestamp("2025-08-01 10:00"), buy=buy, sell=sell,
         short=short, cover=cover, limit_price=100.25, stop_loss=97.0,
         profit_take=104.5, new_pos=1 if buy else (-1 if short else 0))
+    trader.process_order_queue()
+    if trader.last_order_action is not None:
+        action["doTrade0_rs"] = trader.last_order_action["doTrade0_rs"]
+        action["order_ids"] = trader.last_order_action["order_ids"]
+    return action
 
 
 # ---------------------------------------------------------------------------
@@ -161,11 +225,12 @@ def test_mapping_observe_mode(tmp_path):
 
 
 def test_mapping_live_mode_calls_doTrade0(tmp_path):
-    stub = TradeStub()
+    ib = QueueIBStub()
+    stub = QueueOrderStub(ib)
     trader = S4003LiveTrade(make_config(tmp_path, live_trade=True),
                             do_trade_fn=stub,
                             prepare_fn=scripted_prepare({150: "short", 160: "buy"}))
-    trader.ib = object()
+    trader.ib = ib
     df = flat_df()
 
     act = feed(trader, df, 150)   # SHORT entry (flat)
@@ -204,7 +269,7 @@ def test_mapping_live_mode_calls_doTrade0(tmp_path):
     assert rows[1]["profitTakePrice"] == "0.0"
     log = (tmp_path / DEBUG_LOG_NAME).read_text()
     assert "mode=LIVE" in log and "doTrade0Result=1" in log
-    assert '"autoTrade": "object"' in log
+    assert '"autoTrade": "QueueIBStub"' in log
 
 
 def two_day_df(n1=200, n2=200):
@@ -652,6 +717,7 @@ def test_friday_flatten_exit_writes_place_order(tmp_path):
     trader.ib = object()
 
     trader._exit_order("Long", "friday_flatten", pd.Timestamp("2025-08-01 16:55"), 100.25)
+    trader.process_order_queue()
 
     rows = signal_rows(tmp_path)
     assert len(rows) == 1
@@ -750,6 +816,7 @@ def test_place_and_fill_capture_fresh_quotes_after_order_placement(tmp_path):
 
     trade, fill = make_execution_fill(order_id=42)
     trader.on_exec_details(trade, fill)
+    trader.process_signal_log_queue()
 
     rows = signal_rows(tmp_path)
     assert [row["type"] for row in rows] == ["PLACE_ORDER", "FILL_ORDER"]
@@ -805,6 +872,7 @@ def test_unfilled_cancellation_is_logged_once_for_any_terminal_status(tmp_path, 
     trader.on_order_status(trade)
     trader.on_order_status(trade)
     trader._reconcile_order_statuses()
+    trader.process_signal_log_queue()
 
     rows = signal_rows(tmp_path)
     assert len(rows) == 1
@@ -829,6 +897,7 @@ def test_bracket_child_cancellation_uses_entry_exit_action(tmp_path):
 
     child.orderStatus.status = "Cancelled"
     trader.on_order_status(child)
+    trader.process_signal_log_queue()
 
     rows = signal_rows(tmp_path)
     assert len(rows) == 1
@@ -846,6 +915,7 @@ def test_cancellation_before_registration_is_deferred(tmp_path):
     assert not (tmp_path / SIGNAL_LOG_NAME).exists()
 
     trader._register_new_orders(set(), ["SHORT"])
+    trader.process_signal_log_queue()
 
     rows = signal_rows(tmp_path)
     assert len(rows) == 1 and rows[0]["type"] == "CANCELLED_ORDER"
@@ -914,6 +984,7 @@ def test_fill_order_event_driven_partial_dedup_and_dst(tmp_path):
         exec_id="EXEC-2", side="SLD", quantity=0.5, price=6001.25,
         when="2025-08-01 14:31", commission=0.0)
     trader.on_exec_details(second_trade, second_fill)
+    trader.process_signal_log_queue()
 
     rows = signal_rows(tmp_path)
     assert len(rows) == 2 and len(saved) == 2
@@ -950,6 +1021,7 @@ def test_fill_order_db_failure_missing_commission_and_late_report(tmp_path):
     trader.on_exec_details(late_trade, late_fill)
     trader.ib = SimpleNamespace(trades=lambda: [trade])
     trader._reconcile_executions()
+    trader.process_signal_log_queue()
 
     rows = signal_rows(tmp_path)
     assert len(rows) == 1
@@ -1262,6 +1334,7 @@ def retry_trader(tmp_path, ib, sleeps):
     trader.log_contract_identity = lambda: None
     backfill_calls = []
     trader.backfill_gap_from_ib = lambda: backfill_calls.append(1) or 0
+    trader._repair_reconnect_history = lambda now=None: True
     return trader, backfill_calls
 
 
@@ -1294,6 +1367,9 @@ def test_ib_timezone_is_utc_before_connect(tmp_path):
     assert ib.connect_calls == 1
 
 
+RETRY_DELAYS = [5, 5, 60, 60, 60] + [300] * 8
+
+
 def test_startup_ib_retry_succeeds_on_sixth_attempt(tmp_path):
     sleeps = []
     failures = [ConnectionError("IB unavailable") for _ in range(5)]
@@ -1304,32 +1380,118 @@ def test_startup_ib_retry_succeeds_on_sixth_attempt(tmp_path):
     trader.start_stream()
 
     assert ib.connect_calls == 6
-    assert sleeps == [5, 5, 60, 60, 60]
+    assert sleeps == RETRY_DELAYS[:5]
     assert ib.req_calls == 1
     assert trader.live_bars.reqId == 1
     assert trader.is_ib_connected()
     log = (tmp_path / DEBUG_LOG_NAME).read_text()
-    assert "attempt 6/6 failed" not in log
-    assert "startup connection/stream succeeded on attempt 6/6" in log
+    assert "attempt 6/14 failed" not in log
+    assert "startup connection/stream succeeded on attempt 6/14" in log
 
 
-def test_startup_ib_stops_after_six_failed_attempts(tmp_path):
+def test_startup_ib_retry_succeeds_on_seventh_attempt(tmp_path):
+    sleeps = []
+    failures = [ConnectionError("IB unavailable") for _ in range(6)]
+    ib = ConnectionIBStub(
+        failures + [True], [stream_bars(1, "2025-08-01 09:00")])
+    trader, _ = retry_trader(tmp_path, ib, sleeps)
+
+    trader.start_stream()
+
+    assert ib.connect_calls == 7
+    assert sleeps == RETRY_DELAYS[:6]
+    assert ib.req_calls == 1
+    log = (tmp_path / DEBUG_LOG_NAME).read_text()
+    assert "waiting 300 seconds before IB attempt 7/14" in log
+    assert "startup connection/stream succeeded on attempt 7/14" in log
+
+
+def test_startup_ib_retry_succeeds_on_fourteenth_attempt(tmp_path):
+    sleeps = []
+    failures = [ConnectionError("IB unavailable") for _ in range(13)]
+    ib = ConnectionIBStub(
+        failures + [True], [stream_bars(1, "2025-08-01 09:00")])
+    trader, _ = retry_trader(tmp_path, ib, sleeps)
+
+    trader.start_stream()
+
+    assert ib.connect_calls == 14
+    assert sleeps == RETRY_DELAYS
+    assert ib.req_calls == 1
+    log = (tmp_path / DEBUG_LOG_NAME).read_text()
+    assert "waiting 300 seconds before IB attempt 14/14" in log
+    assert "startup connection/stream succeeded on attempt 14/14" in log
+
+
+def test_startup_ib_stops_after_fourteen_failed_attempts(tmp_path):
     sleeps = []
     ib = ConnectionIBStub(
-        [ConnectionError("IB unavailable") for _ in range(6)], [])
+        [ConnectionError("IB unavailable") for _ in range(14)], [])
     trader, _ = retry_trader(tmp_path, ib, sleeps)
     trader.position = 1
 
-    with pytest.raises(ConnectionError, match="after 6 attempts"):
+    with pytest.raises(ConnectionError, match="after 14 attempts"):
         trader.start_stream()
 
-    assert ib.connect_calls == 6
-    assert sleeps == [5, 5, 60, 60, 60]
+    assert ib.connect_calls == 14
+    assert sleeps == RETRY_DELAYS
     assert ib.req_calls == 0
     log = (tmp_path / DEBUG_LOG_NAME).read_text()
-    assert "attempt 6/6 failed" in log
+    assert "attempt 14/14 failed" in log
+    assert "waiting" in log
+    assert "before IB attempt 15" not in log
     assert "stopping program" in log
     assert "flatten manually" in log
+
+
+def test_extended_subscription_failures_consume_attempts(tmp_path):
+    sleeps = []
+    batches = [StreamBarsStub(1) for _ in range(6)]
+    batches.append(stream_bars(7, "2025-08-01 09:00"))
+    ib = ConnectionIBStub([True] * 7, batches)
+    trader, _ = retry_trader(tmp_path, ib, sleeps)
+
+    trader.start_stream()
+
+    assert ib.connect_calls == 7
+    assert ib.req_calls == 7
+    assert sleeps == RETRY_DELAYS[:6]
+    assert trader.live_bars.reqId == 7
+
+
+def test_mid_session_reconnect_succeeds_on_seventh_attempt(tmp_path):
+    sleeps = []
+    initial_bars = stream_bars(1, "2025-08-01 09:00")
+    resumed_bars = stream_bars(2, "2025-08-01 09:05")
+    failures = [ConnectionError("IB unavailable") for _ in range(6)]
+    ib = ConnectionIBStub([True] + failures + [True], [initial_bars, resumed_bars])
+    trader, backfill_calls = retry_trader(tmp_path, ib, sleeps)
+    trader.start_stream()
+    original_trade_start = trader.trade_start_ts
+    original_open_trade = {"type": "Long", "entry_dt": pd.Timestamp("2025-08-01 09:01")}
+    trader.open_trade = original_open_trade
+    trader.position = 1
+    reconciliation_calls = []
+    order_status_calls = []
+    trader._reconcile_executions = lambda: reconciliation_calls.append(1) or []
+    trader._reconcile_order_statuses = lambda: order_status_calls.append(1) or []
+
+    ib.connected = False
+    ib.disconnectedEvent.emit()
+    trader.recover_connection()
+
+    assert ib.connect_calls == 8
+    assert ib.req_calls == 2
+    assert sleeps == RETRY_DELAYS[:6]
+    assert reconciliation_calls == [1]
+    assert order_status_calls == [1]
+    assert backfill_calls == [1]
+    assert trader.open_trade is original_open_trade
+    assert trader.position == 1
+    assert trader.trade_start_ts == original_trade_start
+    log = (tmp_path / DEBUG_LOG_NAME).read_text()
+    assert "reconnect and keepUpToDate re-subscription succeeded on attempt 7/14" in log
+    assert "reconnect repair validated" in log
 
 
 def test_empty_keep_up_to_date_subscription_consumes_retry_attempt(tmp_path):
@@ -1347,7 +1509,7 @@ def test_empty_keep_up_to_date_subscription_consumes_retry_attempt(tmp_path):
     assert trader.live_bars.reqId == 2
 
 
-def test_mid_session_disconnect_reconnects_without_gap_backfill(tmp_path):
+def test_mid_session_disconnect_reconnects_preserves_stream_seed_rules(tmp_path):
     sleeps = []
     initial_bars = stream_bars(1, "2025-08-01 09:00")
     resumed_bars = stream_bars(2, "2025-08-01 09:05")
@@ -1389,7 +1551,7 @@ def test_mid_session_disconnect_reconnects_without_gap_backfill(tmp_path):
     assert pd.Timestamp("2025-08-01 09:06") not in trader.bars_df.index
     log = (tmp_path / DEBUG_LOG_NAME).read_text()
     assert "outageStart=" in log and "outageEnd=" in log
-    assert "no gap backfill performed" in log
+    assert "reconnect repair validated" in log
 
 
 def test_keep_up_to_date_drop_triggers_reconnect_while_socket_is_connected(tmp_path):
@@ -1411,3 +1573,483 @@ def test_keep_up_to_date_drop_triggers_reconnect_while_socket_is_connected(tmp_p
     assert trader.live_bars.reqId == 12
     assert backfill_calls == [1]
     assert not trader._ib_recovery_required
+
+
+def test_reconnect_repair_fills_gap_and_deduplicates(tmp_path):
+    saved = []
+
+    def fetch_stub(conn1, symbolName, startDate, startTime, **kw):
+        start = pd.Timestamp(f"{startDate} {startTime[:2]}:{startTime[2:]}")
+        result = _gap_fetch_result(symbolName, start, 4)
+        return pd.concat([result, result.iloc[[-1]]])
+
+    trader = S4003LiveTrade(
+        make_config(tmp_path, live_trade=False), do_trade_fn=TradeStub(),
+        fetch_history_fn=fetch_stub,
+        save_df_fn=lambda df, **kw: saved.append((df, kw)))
+    trader.bars_df = flat_df(n=76, start="2025-08-01 09:00")
+    trader.ib = object()
+    trader._outage_last_bar_ts = trader.bars_df.index.max()
+
+    assert trader._repair_reconnect_history(
+        now=pd.Timestamp("2025-08-01 10:20:30")) is True
+    assert len(saved) == 1 and len(saved[0][0]) == 4
+    assert len(trader.bars_df) == 80
+    assert trader.bars_df.index.is_unique
+    assert trader.bars_df.index.is_monotonic_increasing
+    assert trader._data_gap_missing == []
+
+
+def test_reconnect_repair_incomplete_history_blocks_entries(tmp_path):
+    def fetch_stub(conn1, symbolName, startDate, startTime, **kw):
+        start = pd.Timestamp(f"{startDate} {startTime[:2]}:{startTime[2:]}")
+        return _gap_fetch_result(symbolName, start, 2)
+
+    trader = S4003LiveTrade(
+        make_config(tmp_path, live_trade=False), do_trade_fn=TradeStub(),
+        fetch_history_fn=fetch_stub, save_df_fn=lambda df, **kw: None)
+    trader.bars_df = flat_df(n=76, start="2025-08-01 09:00")
+    trader.ib = object()
+    trader._outage_last_bar_ts = trader.bars_df.index.max()
+
+    assert trader._repair_reconnect_history(
+        now=pd.Timestamp("2025-08-01 10:20:30")) is False
+    assert len(trader._data_gap_missing) == 2
+    assert "DATA_GAP_BLOCKS_ENTRIES" in (tmp_path / DEBUG_LOG_NAME).read_text()
+
+
+def test_reconnect_repair_db_failure_blocks_entries(tmp_path):
+    def fetch_stub(conn1, symbolName, startDate, startTime, **kw):
+        start = pd.Timestamp(f"{startDate} {startTime[:2]}:{startTime[2:]}")
+        return _gap_fetch_result(symbolName, start, 4)
+
+    def failing_save(df, **kw):
+        raise RuntimeError("DB unavailable")
+
+    trader = S4003LiveTrade(
+        make_config(tmp_path, live_trade=False), do_trade_fn=TradeStub(),
+        fetch_history_fn=fetch_stub, save_df_fn=failing_save)
+    trader.bars_df = flat_df(n=76, start="2025-08-01 09:00")
+    trader.ib = object()
+    trader._outage_last_bar_ts = trader.bars_df.index.max()
+
+    assert trader._repair_reconnect_history(
+        now=pd.Timestamp("2025-08-01 10:20:30")) is False
+    assert len(trader.bars_df) == 76
+    log = (tmp_path / DEBUG_LOG_NAME).read_text()
+    assert "reconnect repair ERROR" in log
+    assert "DATA_GAP_BLOCKS_ENTRIES" in log
+
+
+def test_reconnect_repair_accepts_explicit_exchange_halt(tmp_path):
+    cfg = make_config(tmp_path, live_trade=False)
+    cfg["acceptedDataGaps"] = [{
+        "start": "2025-08-01 10:16", "end": "2025-08-01 10:19"}]
+    trader = S4003LiveTrade(
+        cfg, do_trade_fn=TradeStub(),
+        fetch_history_fn=lambda *a, **k: pd.DataFrame(),
+        save_df_fn=lambda df, **kw: None)
+    trader.bars_df = flat_df(n=76, start="2025-08-01 09:00")
+    trader.ib = SimpleNamespace(isConnected=lambda: True)
+    trader._outage_last_bar_ts = trader.bars_df.index.max()
+    trader.data_gap_blocks_entries = True
+
+    assert trader.maybe_repair_data_gap(
+        now=pd.Timestamp("2025-08-01 10:20:30")) is True
+    assert trader.data_gap_blocks_entries is False
+    assert trader._data_gap_missing == []
+
+
+def test_data_gap_blocks_reversal_but_preserves_nbar_exit(tmp_path):
+    stub = TradeStub()
+    cfg = make_config(tmp_path, live_trade=False)
+    cfg["n1"] = 15
+    trader = S4003LiveTrade(
+        cfg, do_trade_fn=stub,
+        prepare_fn=scripted_prepare({150: "buy", 151: "short"}))
+    df = flat_df()
+    assert feed(trader, df, 150)["event"] == "BUY"
+    trader.data_gap_blocks_entries = True
+    trader._data_gap_entry_block_ts = df.index[151]
+
+    assert feed(trader, df, 151) is None
+    assert trader.position == 1
+    assert feed(trader, df, 164) is None
+    action = feed(trader, df, 165)
+
+    assert action["event"] == "SELL (nbar)"
+    assert trader.position == 0
+    assert stub.calls == []
+    assert "DATA_GAP_BLOCKS_ENTRIES" in (tmp_path / DEBUG_LOG_NAME).read_text()
+
+
+def test_repair_restores_signal_parity_without_backdated_order(tmp_path):
+    def fetch_stub(conn1, symbolName, startDate, startTime, **kw):
+        start = pd.Timestamp(f"{startDate} {startTime[:2]}:{startTime[2:]}")
+        return _gap_fetch_result(symbolName, start, 4)
+
+    stub = TradeStub()
+    prepare = scripted_prepare({76: "buy", 78: "short"})
+    trader = S4003LiveTrade(
+        make_config(tmp_path, live_trade=True), do_trade_fn=stub,
+        prepare_fn=prepare, fetch_history_fn=fetch_stub,
+        save_df_fn=lambda df, **kw: None)
+    complete = flat_df(n=80, start="2025-08-01 09:00")
+    interrupted = complete.drop(index=pd.date_range(
+        "2025-08-01 10:16", "2025-08-01 10:19", freq="min"))
+    trader.bars_df = interrupted
+    trader.ib = object()
+    trader.trade_start_ts = pd.Timestamp("2025-08-01 10:15")
+    trader._outage_last_bar_ts = pd.Timestamp("2025-08-01 10:15")
+
+    assert trader._repair_reconnect_history(
+        now=pd.Timestamp("2025-08-01 10:20:30")) is True
+    repaired_sig = prepare(trader.bars_df)
+    complete_sig = prepare(complete)
+    pd.testing.assert_series_equal(
+        repaired_sig["buySig"], complete_sig["buySig"], check_freq=False)
+    pd.testing.assert_series_equal(
+        repaired_sig["shortSig"], complete_sig["shortSig"], check_freq=False)
+
+    trader._clear_reconnect_repair()
+    trader.MIN_BARS = 1
+    action = trader.evaluate_latest_bar()
+    assert action is None
+    assert stub.calls == []
+    assert "ghost-adopted, no orders" in (tmp_path / DEBUG_LOG_NAME).read_text()
+
+
+def test_periodic_repair_waits_then_retries_and_unblocks(tmp_path):
+    calls = []
+
+    def fetch_stub(conn1, symbolName, startDate, startTime, endDate, endTime, **kw):
+        calls.append((startDate, startTime, endDate, endTime))
+        if len(calls) == 1:
+            return None
+        start = pd.Timestamp(f"{startDate} {startTime[:2]}:{startTime[2:]}")
+        end = pd.Timestamp(f"{endDate} {endTime[:2]}:{endTime[2:]}")
+        n = int((end - start).total_seconds() // 60) + 1
+        return _gap_fetch_result(symbolName, start, n)
+
+    trader = S4003LiveTrade(
+        make_config(tmp_path, live_trade=False), do_trade_fn=TradeStub(),
+        fetch_history_fn=fetch_stub, save_df_fn=lambda df, **kw: None)
+    trader.bars_df = flat_df(n=76, start="2025-08-01 09:00")
+    trader.ib = SimpleNamespace(isConnected=lambda: True)
+    trader._outage_last_bar_ts = trader.bars_df.index.max()
+    trader.data_gap_blocks_entries = True
+
+    assert trader.maybe_repair_data_gap(
+        now=pd.Timestamp("2025-08-01 10:20:30")) is False
+    assert len(calls) == 1
+    assert trader.maybe_repair_data_gap(
+        now=pd.Timestamp("2025-08-01 10:21:00")) is False
+    assert len(calls) == 1
+    assert trader.maybe_repair_data_gap(
+        now=pd.Timestamp("2025-08-01 10:21:31")) is True
+    assert len(calls) == 2
+    assert trader.data_gap_blocks_entries is False
+
+
+def test_reconnect_repairs_before_stream_and_reconciliation(tmp_path):
+    events = []
+    trader = S4003LiveTrade(
+        make_config(tmp_path, live_trade=False), do_trade_fn=TradeStub())
+    trader.ib = object()
+    trader.build_contract = lambda ib: SimpleNamespace(localSymbol="ESZ6")
+    trader.log_contract_identity = lambda: None
+    trader._repair_reconnect_history = lambda now=None: events.append("repair") or True
+    trader._subscribe_live_bars = lambda reconnect=False: events.append("subscribe")
+    trader._reconcile_executions = lambda: events.append("executions") or []
+    trader._reconcile_order_statuses = lambda: events.append("statuses") or []
+
+    assert trader._restore_connected_stream(reconnect=True) is True
+    assert events == ["repair", "subscribe", "executions", "statuses"]
+
+
+def test_expected_repair_minutes_skip_maintenance_and_closed_weekend(tmp_path):
+    trader = S4003LiveTrade(
+        make_config(tmp_path, live_trade=False), do_trade_fn=TradeStub())
+    minutes = list(trader._required_repair_minutes(
+        pd.Timestamp("2025-08-01 16:58"), pd.Timestamp("2025-08-03 18:02")))
+
+    assert minutes == list(pd.DatetimeIndex([
+        "2025-08-01 16:58", "2025-08-01 16:59",
+        "2025-08-03 18:00", "2025-08-03 18:01", "2025-08-03 18:02",
+    ]))
+
+
+# ---------------------------------------------------------------------------
+# H. T8.6 queued callback dispatch and failure-safe position handling
+# ---------------------------------------------------------------------------
+def test_bar_callback_only_enqueues_immutable_order(tmp_path):
+    ib = QueueIBStub()
+    stub = QueueOrderStub(ib)
+    trader = S4003LiveTrade(
+        make_config(tmp_path, live_trade=True), do_trade_fn=stub,
+        prepare_fn=scripted_prepare({150: "buy"}))
+    trader.ib = ib
+    trader.contract = SimpleNamespace(symbol="ES", localSymbol="ES")
+    trader.maybe_reload_config = lambda: None
+    df = flat_df()
+    trader.bars_df = df.iloc[:150].copy()
+    row = df.iloc[150]
+    bar = SimpleNamespace(
+        date=df.index[150], open=row.open, high=row.high, low=row.low,
+        close=row.close, volume=row.volume)
+    ib.in_callback = True
+
+    trader.on_bar_update([bar], True)
+
+    assert stub.calls == [] and ib.sleep_calls == []
+    assert trader.position == 0 and len(trader._order_queue) == 1
+    request = trader._order_queue[0]
+    assert request.key == ("S4003", df.index[150].isoformat(), "BUY")
+    with pytest.raises(Exception):
+        request.event = "SHORT"
+
+    ib.in_callback = False
+    assert trader.process_order_queue() == 1
+    assert len(stub.calls) == 1 and trader.position == 1
+
+
+@pytest.mark.parametrize("first,second,expected", [
+    ("buy", "short", "SHORT+SELL"),
+    ("short", "buy", "BUY+COVER"),
+])
+def test_callback_reversal_directions_dispatch_after_return(
+        tmp_path, first, second, expected):
+    ib = QueueIBStub()
+    stub = QueueOrderStub(ib)
+    trader = S4003LiveTrade(
+        make_config(tmp_path, live_trade=True), do_trade_fn=stub,
+        prepare_fn=scripted_prepare({150: first, 160: second}))
+    trader.ib = ib
+    trader.contract = SimpleNamespace(symbol="ES", localSymbol="ES")
+    trader.maybe_reload_config = lambda: None
+    df = flat_df()
+    trader.bars_df = df.iloc[:150].copy()
+
+    for position, expected_event in ((150, first.upper()), (160, expected)):
+        trader.bars_df = df.iloc[:position].copy()
+        row = df.iloc[position]
+        bar = SimpleNamespace(
+            date=df.index[position], open=row.open, high=row.high,
+            low=row.low, close=row.close, volume=row.volume)
+        ib.in_callback = True
+        trader.on_bar_update([bar], True)
+        assert len(stub.calls) == (0 if position == 150 else 1)
+        ib.in_callback = False
+        trader.process_order_queue()
+        assert trader.last_order_action["event"] == expected_event
+
+    assert len(stub.calls) == 2
+    assert trader.position == (-1 if second == "short" else 1)
+
+
+def test_do_trade_callback_guard_fails_before_any_submission():
+    import ibAutotrade
+
+    with ibAutotrade.ib_callback_context():
+        with pytest.raises(RuntimeError, match="main IB event loop"):
+            ibAutotrade.doTrade0(
+                None, None, 1, 0, 0, 0, 100.0, 97.0, 104.5, 1,
+                2500, True, True, 4, 4, 1)
+
+
+def test_order_queue_deduplicates_and_prioritizes_exit(tmp_path):
+    ib = QueueIBStub()
+    stub = QueueOrderStub(ib)
+    trader = S4003LiveTrade(
+        make_config(tmp_path, live_trade=True), do_trade_fn=stub)
+    trader.ib = ib
+    bar_dt = pd.Timestamp("2025-08-01 10:00")
+
+    first = trader._take(
+        "BUY", bar_dt, buy=1, sell=0, short=0, cover=0,
+        limit_price=100.0, stop_loss=97.0, profit_take=104.5, new_pos=1)
+    duplicate = trader._take(
+        "BUY", bar_dt, buy=1, sell=0, short=0, cover=0,
+        limit_price=100.0, stop_loss=97.0, profit_take=104.5, new_pos=1)
+    trader._take(
+        "SELL (nbar)", bar_dt + pd.Timedelta(minutes=1),
+        buy=0, sell=1, short=0, cover=0, limit_price=100.0,
+        stop_loss=0.0, profit_take=0.0, new_pos=0, open_trade_after=None)
+
+    assert first["doTrade0_rs"] == "QUEUED"
+    assert duplicate["doTrade0_rs"] == "DUPLICATE"
+    assert len(trader._order_queue) == 2
+    trader.process_order_queue()
+    assert [(call["sell"], call["buy"]) for call in stub.calls] == [(1, 0), (0, 1)]
+
+
+@pytest.mark.parametrize("failure", [0, RuntimeError("rejected"), "missing_ids"])
+def test_failed_or_uncertain_entry_preserves_state_and_never_retries(
+        tmp_path, failure):
+    stub = ResultTradeStub(
+        RuntimeError("rejected") if isinstance(failure, Exception) else
+        (1 if failure == "missing_ids" else failure))
+    trader = S4003LiveTrade(
+        make_config(tmp_path, live_trade=True), do_trade_fn=stub)
+    trader.ib = object()
+    trader._take(
+        "BUY", pd.Timestamp("2025-08-01 10:00"),
+        buy=1, sell=0, short=0, cover=0, limit_price=100.0,
+        stop_loss=97.0, profit_take=104.5, new_pos=1)
+
+    trader.process_order_queue()
+    trader.process_order_queue()
+
+    assert len(stub.calls) == 1
+    assert trader.position == 0 and trader.open_trade is None
+    assert trader.order_mismatch_blocks_entries
+    assert trader.unresolved_order is not None
+    assert "ORDER_SUBMISSION_MISMATCH" in (tmp_path / DEBUG_LOG_NAME).read_text()
+
+
+def test_reversal_without_exit_fill_stays_unresolved_until_broker_update(tmp_path):
+    ib = QueueIBStub()
+    ib.broker_quantity = -1.0
+
+    def partial_submission(*args, **kwargs):
+        ib.order_trades.append(make_order_trade(
+            42, action="BUY", quantity=2.0, status="Filled"))
+        return 1
+
+    old_trade = {"type": "Short", "entry_dt": pd.Timestamp("2025-08-01 09:00")}
+    new_trade = {"type": "Long", "entry_dt": pd.Timestamp("2025-08-01 10:00")}
+    trader = S4003LiveTrade(
+        make_config(tmp_path, live_trade=True), do_trade_fn=partial_submission,
+        save_execution_fn=lambda record, **kwargs: 1)
+    trader.ib = ib
+    trader.position = -1
+    trader.open_trade = old_trade
+    trader._take(
+        "BUY+COVER", pd.Timestamp("2025-08-01 10:00"),
+        buy=1, sell=0, short=0, cover=1, limit_price=100.0,
+        stop_loss=97.0, profit_take=104.5, new_pos=1,
+        open_trade_after=new_trade)
+
+    trader.process_order_queue()
+
+    assert trader.position == -1
+    assert trader.order_mismatch_blocks_entries
+    assert trader.unresolved_order is not None
+
+    ib.broker_quantity = 1.0
+    trade, fill = make_execution_fill(order_id=42, side="BOT", quantity=2.0)
+    trader.on_exec_details(trade, fill)
+    assert trader._reconcile_position_state()
+
+    assert trader.position == 1 and trader.open_trade == new_trade
+    assert trader.unresolved_order is None
+    assert not trader.order_mismatch_blocks_entries
+
+
+def test_stale_request_is_discarded_without_order_dispatch(tmp_path):
+    ib = QueueIBStub()
+    stub = QueueOrderStub(ib)
+    trader = S4003LiveTrade(
+        make_config(tmp_path, live_trade=True), do_trade_fn=stub)
+    trader.ib = ib
+    trader.bars_df = flat_df(n=151)
+    trader._take(
+        "BUY", trader.bars_df.index[-1], buy=1, sell=0, short=0, cover=0,
+        limit_price=100.0, stop_loss=97.0, profit_take=104.5, new_pos=1)
+    trader.bars_df = flat_df(n=152)
+
+    trader.process_order_queue()
+
+    assert stub.calls == [] and trader.position == 0
+    assert "stale/backfilled order request discarded" in (
+        tmp_path / DEBUG_LOG_NAME).read_text()
+
+
+def test_friday_callback_queues_cancel_before_flatten_order(tmp_path):
+    ib = QueueIBStub()
+    ib.order_trades.append(make_order_trade(1, action="BUY", status="Submitted"))
+    stub = QueueOrderStub(ib)
+    trader = S4003LiveTrade(
+        make_config(tmp_path, live_trade=True), do_trade_fn=stub,
+        prepare_fn=scripted_prepare({}))
+    trader.ib = ib
+    trader.contract = SimpleNamespace(symbol="ES", localSymbol="ES")
+    trader.maybe_reload_config = lambda: None
+    trader.position = 1
+    trader.open_trade = {"type": "Long", "entry_dt": pd.Timestamp("2025-08-01 09:00")}
+    df = friday_monday_df()
+    trader.bars_df = df.iloc[:475].copy()
+    row = df.iloc[475]
+    bar = SimpleNamespace(
+        date=df.index[475], open=row.open, high=row.high, low=row.low,
+        close=row.close, volume=row.volume)
+    ib.in_callback = True
+
+    trader.on_bar_update([bar], True)
+
+    assert ib.cancelled == [] and stub.calls == []
+    assert [request.event for request in trader._order_queue] == [
+        "FRIDAY_FLATTEN_CANCEL", "SELL (friday_flatten)"]
+
+    ib.in_callback = False
+    trader.process_order_queue()
+    assert ib.cancelled == [1]
+    assert len(stub.calls) == 1 and stub.calls[0]["sell"] == 1
+
+
+def test_reversal_cancellation_then_ib_sleep_runs_after_callback(tmp_path):
+    import ibAutotrade
+
+    ib = QueueIBStub()
+    ib.order_trades.append(make_order_trade(
+        9, action="SELL", parent_id=100, status="Submitted"))
+    calls = []
+
+    def cancel_then_sleep(*args, **kwargs):
+        assert not ib.in_callback
+        assert not ibAutotrade.is_ib_callback_context()
+        ib.cancelOrder(ib.order_trades[0].order)
+        ib.sleep(0.5)
+        calls.append((args, kwargs))
+        ib.order_trades.append(make_order_trade(
+            42, action="SELL", quantity=2.0, status="Filled"))
+        ib.broker_quantity = -1.0
+        return 1
+
+    trader = S4003LiveTrade(
+        make_config(tmp_path, live_trade=True), do_trade_fn=cancel_then_sleep)
+    trader.ib = ib
+    trader.position = 1
+    trader.open_trade = {"type": "Long", "entry_dt": pd.Timestamp("2025-08-01 09:00")}
+    with ibAutotrade.ib_callback_context():
+        ib.in_callback = True
+        trader._take(
+            "SHORT+SELL", pd.Timestamp("2025-08-01 10:00"),
+            buy=0, sell=1, short=1, cover=0, limit_price=100.0,
+            stop_loss=103.0, profit_take=95.5, new_pos=-1,
+            open_trade_after={"type": "Short", "entry_dt": pd.Timestamp("2025-08-01 10:00")})
+        assert calls == [] and ib.sleep_calls == []
+
+    ib.in_callback = False
+    trader.process_order_queue()
+    assert ib.cancelled == [9] and ib.sleep_calls == [0.5]
+    assert len(calls) == 1 and trader.position == -1
+
+
+def test_pending_entry_parent_suppresses_queued_entry(tmp_path):
+    ib = QueueIBStub()
+    ib.order_trades.append(make_order_trade(7, action="BUY", status="Submitted"))
+    stub = QueueOrderStub(ib)
+    trader = S4003LiveTrade(
+        make_config(tmp_path, live_trade=True), do_trade_fn=stub)
+    trader.ib = ib
+    trader._take(
+        "SHORT", pd.Timestamp("2025-08-01 10:00"),
+        buy=0, sell=0, short=1, cover=0, limit_price=100.0,
+        stop_loss=103.0, profit_take=95.5, new_pos=-1)
+
+    trader.process_order_queue()
+
+    assert stub.calls == [] and trader.position == 0
+    assert trader.last_order_action["doTrade0_rs"] == "PENDING_ORDER"
+    assert not (tmp_path / SIGNAL_LOG_NAME).exists()

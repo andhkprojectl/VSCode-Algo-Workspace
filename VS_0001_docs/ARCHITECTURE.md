@@ -15,8 +15,9 @@
 ### Strategy VS_4003
 - **Role:** Implement trading strategy 4003
 - **Owns:** test, trade using strategy 4003
-- **Must NOT:** use the backtest-only RF gate or stn1/sln1 daily stops in walk-forward or live (they are research-only per PRD FR-3); production uses the pure-AFL strategyS4003 engine (PRD FR-6).
-- **Depends on:** Maria Db data and data got from Interactive broker
+- **Must NOT:** use an RF gate or stn1/sln1 daily stops in walk-forward or the existing pure-AFL `S4003_live.py`; never run backtest parameter search or RF training inside a live-bar callback.
+- **RF variant (implemented T8.2 code; acceptance pending):** `S4003_liveRF.py` reuses the base live infrastructure but loads one offline-trained model bundle and applies inference-only RF vetoes plus the selected daily stops, as specified in PRD FR-6A. The model producer is `3 BackTest/S4003_backtest.py`; liveRF is only a consumer.
+- **Depends on:** Maria Db data and data got from Interactive broker; liveRF additionally depends on a validated `Live Trade.rfModelPath` model bundle and the S0001 feature engineer.
 - **Design:** [VS_0001_docs/VS_4003_design.md](VS_0001_docs/VS_4003_design.md)
 
 
@@ -57,5 +58,17 @@ Refer to `VS_0007_dbAndFile/mariaDB`, schema `IBTradingDb`: `ticker1Min` (1-min 
 
 ### Live
 
-`liveTrade.py --strategy 4003` -> call VS_4000_strategy/VS_<id>_<YYYYMMDD>_<SYMBOL>/6 liveTrade/S<id>_live.py`, live trade strategy <id>
+Implemented RF wrapper (T8.3): `liveTrade.py --strategy S4003` -> `VS_4000_strategy/VS_4003_20260827_ES/6 liveTrade/S4003_liveRF.py`. The RF target is explicit, with an actionable missing-file error and no silent fallback to base. The pure-AFL base remains available only through its direct program path for S4003; other strategy mappings are unchanged.
+
+### Offline RF training and liveRF inference (implemented T8.2/T8.3 code; acceptance pending)
+
+1. Operator completes DB ingestion/hole checks and sets a rolling `Backtest Test` window ending at the latest complete trading day.
+2. `backtest.py --strategy S4003` -> `S4003_backtest.py` performs the two-phase parameter search and RF training offline, then writes `S4003_4_randomforest_model.pkl` to `Backtest Test.outputFolder`.
+3. Operator reviews the targets/model metadata and promotes the validated candidate to the separate active path configured by `Live Trade.rfModelPath`; a failed candidate leaves the previous active model unchanged.
+4. While flat with no pending orders, operator restarts `6 liveTrade/S4003_liveRF.py`. Startup atomically loads the model, feature names, thresholds, w1/n1/e1 and stn1/sln1 from that bundle.
+5. Each new one-minute bar follows: append stream bar -> `_prepare` on the rolling window -> skip RF when there is no eligible entry -> otherwise build S0001 features through the completed signal bar -> one `predict_proba` call -> long/short threshold veto -> persist/reapply the decision -> `simulate_with_daily_stops` with the saved parameters -> existing reconciliation/`doTrade0`/DB/log paths.
+6. LiveRF never loads the candidate automatically, never trains or searches per bar, and never changes model parameters during an open trade. Detailed requirements are in PRD FR-6A and VS_4003_design.md.
+
+### Queued order dispatch (T8.6/T4.13; offline-tested, paper validation pending)
+IB callbacks enqueue immutable, de-duplicated order requests rather than calling `doTrade0` directly. After callbacks return, the main IB event-loop path executes one request at a time on the existing connection, prioritizing safety exits and Friday flattening, then drains signal-log writes. A guard in `ibAutotrade.py` rejects callback-context order submission before any order is placed. Failed or uncertain submissions preserve last-known state, block new entries and reconcile actual IB positions/open orders/executions; exits and reversals remain unresolved until broker execution/position evidence confirms them. This boundary applies to base live and liveRF without changing reversal leg or price semantics.
 

@@ -6,19 +6,43 @@ Python port of the AmiBroker AFL trade-execution function `doTrade00`
 autotradeURV1.txt / L8001_autotrade_UR_V1.txt (see ibAutotrade.md).
 
 Safety: test against paper TWS/Gateway only (port 7497 / 4002); never
-transmit real orders from tests. autoTrade.afl remains the single source
-of truth for the trading logic.
+transmit real orders from tests. doTrade0 rejects IB callback-context calls
+before connection or order submission; callers enqueue work for the main IB
+event loop. autoTrade.afl remains the single source of truth for trading logic.
 """
 
 import datetime
 import os
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from ib_insync import IB, LimitOrder, MarketOrder, StopLimitOrder, StopOrder
 
 LOG_FILE = (r"C:\Project\ProjectLife\VSCode Algo Workspace DataFile"
             r"\trade_log\TWSTrade111.log")
 PROGRAM_NAME = "ibAutotrade.py"
+_ib_callback_depth = ContextVar("ib_callback_depth", default=0)
+
+
+@contextmanager
+def ib_callback_context():
+    token = _ib_callback_depth.set(_ib_callback_depth.get() + 1)
+    try:
+        yield
+    finally:
+        _ib_callback_depth.reset(token)
+
+
+def is_ib_callback_context():
+    return _ib_callback_depth.get() > 0
+
+
+def assert_order_dispatch_allowed():
+    if is_ib_callback_context():
+        raise RuntimeError(
+            "doTrade0 cannot run inside an IB callback; enqueue the order and "
+            "dispatch it from the main IB event loop after the callback returns")
 
 
 def _ib_is_connected(ib):
@@ -293,6 +317,7 @@ def doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price,
 
     Returns 1 if any order action was placed, else 0.
     """
+    assert_order_dispatch_allowed()
     if auto_trade is None:
         auto_trade = AutoTrade(host, port, client_id, auto_connect=False)
     elif isinstance(auto_trade, IB):
