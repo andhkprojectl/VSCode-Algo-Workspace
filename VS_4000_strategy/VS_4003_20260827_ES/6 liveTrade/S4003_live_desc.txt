@@ -56,16 +56,21 @@ Normal startup and runtime sequence:
    waits run later in the main loop.
 
 8. evaluate_latest_bar() prepares at most lookbackBars rows with
-   strategyS4003._prepare and runs _simulate_fast from S4003_walkforward.py.
-   Entry signals are shifted by the strategy, so a signal generated on a closed
-   bar is acted on at the next bar. At least MIN_BARS = 150 rows are required
-   before evaluation.
+   strategyS4003._prepare and runs _simulate_fast from S4003_walkforward.py with
+   simulate_stop_profit=False. Stop-loss/profit-taking is left entirely to the
+   existing IB bracket; simulated stop/profit closes do not flatten live state or
+   suppress n-bar. Entry signals are shifted by the strategy, so a signal
+   generated on a closed bar is acted on at the next bar. At least MIN_BARS = 150
+   rows are required before evaluation.
 
 9. _reconcile() compares the simulated trade list with the tracked position:
    - New long/short entries produce BUY or SHORT actions.
    - Reversals produce BUY+COVER or SHORT+SELL actions.
-   - N-bar and force exits without immediate re-entry produce SELL or COVER.
+   - N-bar and force exits without immediate re-entry produce SELL or COVER even
+     after earlier stop/profit price crossings without an actual child fill.
    - Stop-loss and profit-take exits are left to the existing IB bracket orders.
+   - Actual broker-flat reconciliation clears any adopted engine trade so a
+     later n-bar cannot reverse a position already closed at IB.
    - An older simulated entry is "ghost-adopted" for state tracking only; no
      retroactive order is sent, and its later exit also produces no order.
    - The engine's final "eod" trade is interpreted as a position still open,
@@ -92,16 +97,17 @@ Entry and exit price behavior:
 - New-position stop and profit prices are anchored to the entry bar Open and
   max3BarAtr14_1. Profit distance is w1 times the stop distance.
 - doTrade0 places entry brackets with stop and, when applicable, profit child
-  orders. Reversal orders combine the exit and entry quantities as implemented
-  in ibAutotrade.py. Its callback guard rejects accidental direct submission
-  before connection or order placement.
+  orders. Reversal calls submit independent positionSize Day exit and GTD entry
+  orders with a positionSize bracket, avoiding IB's expansion of children to a
+  combined 2x parent quantity. Its callback guard rejects accidental direct
+  submission before connection or order placement.
 
 Signal transition and failure behavior:
 
-- BUY while SHORT and SHORT while LONG retain the existing one-call/two-leg
-  semantics and bracket prices. The main-loop request cancels old brackets and
-  submits one 2 * positionSize parent plus the new bracket. Cancellation followed
-  by IB.sleep() is valid only in this main-loop context.
+- BUY while SHORT and SHORT while LONG retain the one-call/two-leg semantics and
+  bracket prices. The main-loop request cancels old brackets, submits the actual
+  exit leg and submits a separate entry bracket, each with positionSize.
+  Cancellation followed by IB.sleep() is valid only in this main-loop context.
 - A successful exit/reversal submission does not by itself prove the old exit
   filled. The prior position/open trade remains last-known state and the request
   is marked ORDER_AWAITING_EXIT_FILL. Actual executions and IB positions/open
@@ -111,7 +117,9 @@ Signal transition and failure behavior:
   blindly assigned, new entries are blocked with
   ORDER_RECONCILIATION_REQUIRED, and the request is never automatically retried.
   Broker reconciliation can clear the block only when actual IB state resolves
-  the request. An old-bracket cancellation without an exit fill stays unresolved.
+  the request. A broker-confirmed failed entry remains flat with its prior open
+  trade state rather than creating a ghost position. An old-bracket cancellation
+  without an exit fill stays unresolved.
 - Stop/profit exits remain broker-bracket business. Ghost-adopted historical
   entries and stale/backfilled queued requests never dispatch orders.
 
@@ -136,15 +144,19 @@ Outputs under Live Trade.outputFolder:
 
 - S4003_live_signals.log
   Contains only PLACE_ORDER, FILL_ORDER and CANCELLED_ORDER records in this
-  16-column CSV schema:
+  17-column CSV schema:
   dateTime, programName, symbolName, signalName, type, limitPrice,
   stopLossPrice, profitTakePrice, numContracts, returnCode, fillPrice,
-  commission, orderId, execId, bidPrice, askPrice. PLACE_ORDER records contain
-  the first newly observed IB order ID in orderId (the parent order for a
-  bracket, shared by both legs of a reversal), or leave it blank when no new
-  order is observed. FILL_ORDER and CANCELLED_ORDER records contain the actual
-  filled/cancelled order's IB order ID; CANCELLED_ORDER has empty execId because
-  no execution occurred. Immediately before every record, a fresh current
+  commission, orderId, parentOrderId, execId, bidPrice, askPrice. PLACE_ORDER
+  records contain the first newly observed IB order ID in orderId (the entry
+  parent for a bracket, or the Day exit order for a reversal, shared by both
+  placement legs), or leave it blank when no new order is observed. FILL_ORDER
+  and CANCELLED_ORDER records contain the actual filled/cancelled order's IB
+  order ID. Every parent BUY/SHORT/SELL/COVER fill uses its own orderId as
+  parentOrderId; every stop-loss/profit-taking child fill uses the actual IB
+  parent entry order ID from parentId. parentOrderId is blank for PLACE_ORDER
+  and CANCELLED_ORDER, and CANCELLED_ORDER has empty execId because no execution
+  occurred. Immediately before every record, a fresh current
   bid/ask snapshot is requested with reqMktData using bounded polling and
   cancelMktData cleanup. Unavailable values are blank with a debug warning and
   never suppress the record. A legacy free-text file or CSV file with an old
@@ -479,7 +491,7 @@ S4003LiveTrade constructor and logging:
   returns second precision with an explicit numeric UTC offset.
 
 - _ensure_signal_log_header()
-  Creates the 16-column CSV header for a new signal log. Rotates an existing
+  Creates the 17-column CSV header for a new signal log. Rotates an existing
   legacy free-text file or old-header CSV first instead of mixing schemas.
 
 - _valid_quote_price(value) / _get_signal_quote(record_type)
@@ -657,7 +669,9 @@ Order dispatch and order/fill tracking:
   Preserve last-known state on failure/uncertainty, block entries and reconcile
   actual IB positions, pending parents and executions without automatic retry.
   Exit/reversal requests remain unresolved until actual broker evidence supports
-  the intended state. ORDER_SUBMISSION_MISMATCH, ORDER_AWAITING_EXIT_FILL,
+  the intended state. When the broker is flat with no pending parent, any adopted
+  engine trade is cleared so a later n-bar cannot reverse the closed position.
+  ORDER_SUBMISSION_MISMATCH, ORDER_AWAITING_EXIT_FILL,
   ORDER_RECONCILIATION_REQUIRED and ORDER_RECONCILED are operational log events.
 
 - process_signal_log_queue()
@@ -676,17 +690,19 @@ Order dispatch and order/fill tracking:
 - on_exec_details(trade, fill)
   IB execDetailsEvent callback and primary fill trigger. Filters by symbol and
   duplicate execId, builds a record containing strategy S4003, ticker, orderId,
-  execId, UTC execution time, side, quantity, price, actual IB commission,
-  exchange, and account. Processes a known submitted order immediately or
+  parentOrderId, execId, UTC execution time, side, quantity, price, actual IB
+  commission, exchange, and account. parentOrderId comes from the IB order's
+  parentId for a child and falls back to the fill's own orderId when parentId
+  is zero for a parent order. Processes a known submitted order immediately or
   defers it until registration. Each distinct execution, including partial
   fills, is handled independently.
 
 - _save_execution_record(record)
   Captures fresh bid/ask and writes one FILL_ORDER row per execId with BOT/SLD
-  mapped to BUY/SELL, actual quantity/price, New York execution time, and
-  commission (blank with a warning if unavailable). Then calls
-  save_execution_fn independently; a DB failure is logged without removing or
-  duplicating the CSV record.
+  mapped to BUY/SELL, actual quantity/price, New York execution time, the actual
+  orderId/parentOrderId relationship, and commission (blank with a warning if
+  unavailable). Then calls save_execution_fn independently; a DB failure is
+  logged without removing or duplicating the CSV record.
 
 - stop()
   Best-effort IB disconnect followed by an always-on shutdown debug-log entry.
@@ -724,14 +740,16 @@ Order dispatch and order/fill tracking:
 - _simulate_fast(O, H, L, C, atr14, max3, buy, shr, dts, start_pos,
                  profit_mult, stop_period1, entry_limit_atr_frac, limit_mode,
                  commission_per_trade, point_value, num_contracts,
-                 initial_capital)
+                 initial_capital, simulate_stop_profit=True)
   Source:
     VS_4000_strategy/VS_4003_20260827_ES/4 Walk Forward Test/S4003_walkforward.py
   What it does:
     Fast list-based transcription of strategyS4003._simulate. Simulates entries,
     stop/profit exits, N-bar exits, opposite-signal force exits, trade P&L, and
-    equity with walk-forward semantics. Returns (trades, equity); live trading
-    uses trades and discards equity.
+    equity with walk-forward semantics. The default preserves research behavior;
+    live trading passes simulate_stop_profit=False so stop/profit is handled by
+    IB while N-bar remains enabled. Returns (trades, equity); live trading uses
+    trades and discards equity.
   Additional import effect:
     Importing S4003_walkforward replaces the strategy module's _lin_reg_slope
     and _bars_since_min helpers with the file's faster, equivalent implementations

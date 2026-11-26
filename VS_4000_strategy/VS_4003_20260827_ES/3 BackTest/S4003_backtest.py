@@ -366,7 +366,8 @@ Generated: {datetime.now().strftime(DT_FORMAT)}</p>
 # blocking)
 # ===========================================================================
 def simulate_with_daily_stops(sig, stn1=None, sln1=None, contracts=None,
-                              w1=None, n1=None, e1=None, exit_cost=None):
+                              w1=None, n1=None, e1=None, exit_cost=None,
+                              simulate_stop_profit=True):
     """AFL-faithful S4003 trade loop plus daily trading stops.
 
     Daily counters are keyed by the EXIT bar's calendar date; new entries on
@@ -374,7 +375,8 @@ def simulate_with_daily_stops(sig, stn1=None, sln1=None, contracts=None,
     losses_that_day > sln1 (pnl < 0 trades). None disables a stop.
     w1/n1/e1/exit_cost override the strategyS4003 class attributes, so
     candidate evaluation does not mutate shared class state (thread-safe).
-    Returns (trades list of dict, equity ndarray, in_market ndarray).
+    Live trading can disable simulated stop/profit exits while retaining
+    n-bar exits. Returns (trades list of dict, equity ndarray, in_market ndarray).
     """
     cls = strategyS4003
     ct = cls.num_contracts if contracts is None else contracts
@@ -485,13 +487,13 @@ def simulate_with_daily_stops(sig, stn1=None, sln1=None, contracts=None,
             cur['mae'] = min(cur['mae'], L[i] - long_fill)
             cur['mfe'] = max(cur['mfe'], H[i] - long_fill)
             exit_price = None
-            if (L[i] <= long_stop) or short_force_sell:
+            if (simulate_stop_profit and (L[i] <= long_stop)) or short_force_sell:
                 if short_force_sell:
                     exit_price, reason = O[i], 'force'
                     short_force_sell = False
                 else:
                     exit_price, reason = long_stop, 'stop'
-            elif H[i] >= long_profit:
+            elif simulate_stop_profit and H[i] >= long_profit:
                 exit_price, reason = long_profit, 'profit'
             if exit_price is not None:
                 buy[i] = 0
@@ -514,13 +516,13 @@ def simulate_with_daily_stops(sig, stn1=None, sln1=None, contracts=None,
             cur_s['mae'] = min(cur_s['mae'], short_fill - H[i])
             cur_s['mfe'] = max(cur_s['mfe'], short_fill - L[i])
             exit_price = None
-            if (H[i] >= short_stop) or buy_force_cover:
+            if (simulate_stop_profit and (H[i] >= short_stop)) or buy_force_cover:
                 if buy_force_cover:
                     exit_price, reason = O[i], 'force'
                     buy_force_cover = False
                 else:
                     exit_price, reason = short_stop, 'stop'
-            elif L[i] <= short_profit:
+            elif simulate_stop_profit and L[i] <= short_profit:
                 exit_price, reason = short_profit, 'profit'
             if exit_price is not None:
                 shr[i] = 0

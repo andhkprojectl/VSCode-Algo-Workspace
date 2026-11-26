@@ -134,6 +134,8 @@ class AutoTrade:
             rounded_no = price - frp
             if abs(rounded_no - price) > abs(rounded_no + tick - price):
                 round_to_price = rounded_no + tick
+            else:
+                round_to_price = rounded_no
         elif round_type == 2:
             round_to_price = price - frp + tick
         elif round_type == 3:
@@ -313,7 +315,9 @@ def doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price,
     orderTimeoutSec, generated in IB's UTC format immediately before bracket
     placement; bracket stop-loss/profit-take children are always GTC; plain
     sell/cover exits are Day. `is_intra_day` is reserved and ignored - it no
-    longer changes any TIF.
+    longer changes any TIF. Reversals submit independent num_contracts Day exit
+    and GTD entry legs, with num_contracts bracket children; a combined 2x
+    parent is not used because IB expands its children to the parent quantity.
 
     Returns 1 if any order action was placed, else 0.
     """
@@ -523,24 +527,34 @@ def doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price,
         already_reset_semaphore = True
         if auto_trade.cancel_pending_order(symbol1):
             ib.sleep(0.5)
-        auto_trade.write_line(f"buy and cover. [{symbol1}][{qty1}][{LIMIT_PRICE_BUY:.4f}]"
-                              f"[{STOP_PRICE_BUY:.4f}][{PROFIT_TAKING_PRICE_BUY:.4f}]"
-                              f"[{stop_loss_price:.4f}][{profit_take_price:.4f}]"
-                              f"[{stp_lmt_order_price:.4f}]")
-        qty2 = 2 * qty1
         if is_mkt_order:
-            parent = MarketOrder("BUY", qty2, tif=parent_tif)
+            cover_trade = ib.placeOrder(
+                contract, MarketOrder("BUY", qty1, tif=exit_tif))
         else:
-            parent = LimitOrder("BUY", qty2,
+            cover_trade = ib.placeOrder(
+                contract, LimitOrder("BUY", qty1,
+                                     _round_child_prices(LIMIT_PRICE_BUY, tick),
+                                     tif=exit_tif))
+        cover_order_id = cover_trade.order.orderId
+        auto_trade.write_line(
+            f"cover leg. [{symbol1}][{qty1}] order id=[{cover_order_id}]")
+
+        # Independent entry and exit legs keep the new bracket at qty1; IB
+        # expands bracket children to the parent quantity when a 2x parent is used.
+        if is_mkt_order:
+            parent = MarketOrder("BUY", qty1, tif=parent_tif)
+        else:
+            parent = LimitOrder("BUY", qty1,
                                 _round_child_prices(LIMIT_PRICE_BUY, tick), tif=parent_tif)
         parent.goodTillDate = _gtd_expiry(orderTimeoutSec)
-        # reversal children use a plain stop (AFL places STP with limit 0)
         stop_child = StopOrder("SELL", qty1, STOP_PRICE_BUY, tif=child_tif)
         profit_child = (LimitOrder("SELL", qty1, PROFIT_TAKING_PRICE_BUY, tif=child_tif)
                         if is_perform_profit_taking else None)
         parent_trade = _place_bracket(auto_trade, contract, parent, stop_child, profit_child)
         order_id = parent_trade.order.orderId
-        auto_trade.write_line(f"After buy and cover. return rs = 1. Buy and cover order id = [{order_id}]")
+        auto_trade.write_line(
+            f"After buy and cover. return rs = 1. Cover order id = "
+            f"[{cover_order_id}]; buy order id = [{order_id}]")
         rs = 1
 
     # 6. place short and sell order at the same time
@@ -549,28 +563,34 @@ def doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price,
             and curr_position_size > 0):
         _writeback_quota()
         already_reset_semaphore = True
-        auto_trade.write_line(f"short and sell. [{symbol1}][{curr_position_size}]"
-                              f"[{LIMIT_PRICE_SELL:.4f}]")
         if auto_trade.cancel_pending_order(symbol1):
             ib.sleep(0.5)
-        auto_trade.write_line(f"short and sell. [{symbol1}][{2 * qty1}]"
-                              f"[{LIMIT_PRICE_SELL:.4f}][{STOP_PRICE_SELL:.4f}]"
-                              f"[{PROFIT_TAKING_PRICE_SHORT:.4f}][{stop_loss_price:.4f}]"
-                              f"[{profit_take_price:.4f}]")
-        qty2 = 2 * qty1
         if is_mkt_order:
-            parent = MarketOrder("SELL", qty2, tif=parent_tif)
+            sell_trade = ib.placeOrder(
+                contract, MarketOrder("SELL", qty1, tif=exit_tif))
         else:
-            parent = LimitOrder("SELL", qty2,
+            sell_trade = ib.placeOrder(
+                contract, LimitOrder("SELL", qty1,
+                                     _round_child_prices(LIMIT_PRICE_SELL, tick),
+                                     tif=exit_tif))
+        sell_order_id = sell_trade.order.orderId
+        auto_trade.write_line(
+            f"sell leg. [{symbol1}][{qty1}] order id=[{sell_order_id}]")
+
+        if is_mkt_order:
+            parent = MarketOrder("SELL", qty1, tif=parent_tif)
+        else:
+            parent = LimitOrder("SELL", qty1,
                                 _round_child_prices(LIMIT_PRICE_SELL, tick), tif=parent_tif)
         parent.goodTillDate = _gtd_expiry(orderTimeoutSec)
-        # reversal children use a plain stop (AFL places STP with limit 0)
         stop_child = StopOrder("BUY", qty1, STOP_PRICE_SELL, tif=child_tif)
         profit_child = (LimitOrder("BUY", qty1, PROFIT_TAKING_PRICE_SHORT, tif=child_tif)
                         if is_perform_profit_taking else None)
         parent_trade = _place_bracket(auto_trade, contract, parent, stop_child, profit_child)
         order_id = parent_trade.order.orderId
-        auto_trade.write_line(f"After short and sell. return rs = 1. Short and sell order id = [{order_id}]")
+        auto_trade.write_line(
+            f"After short and sell. return rs = 1. Sell order id = "
+            f"[{sell_order_id}]; short order id = [{order_id}]")
         rs = 1
 
     # final check make sure release semaphore

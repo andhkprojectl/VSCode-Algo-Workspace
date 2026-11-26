@@ -15,8 +15,9 @@ Live trade for VS_4003_20260827_ES (TASKS.md T4.1, PRD.md FR-6).
   before re-subscribing. Unresolved gaps block new entries (not exits) until
   repair succeeds; backfilled historical signals never dispatch orders.
 - Signal evaluation reuses strategyS4003._prepare and _simulate_fast from
-  S4003_walkforward.py with fixed Live Trade w1/n1/e1 values. No code is
-  imported from `1 Prelimary Test`.
+  S4003_walkforward.py with fixed Live Trade w1/n1/e1 values and
+  simulate_stop_profit=False so only broker brackets handle stop/profit exits;
+  n-bar exits remain active. No code is imported from `1 Prelimary Test`.
 - With isMktOrder=true (the FR-6 configuration), the live engine and doTrade0
   both use market-entry semantics at the entry bar Open. Stop/profit brackets
   retain the walk-forward anchors. If isMktOrder=false, entry reference prices
@@ -24,7 +25,8 @@ Live trade for VS_4003_20260827_ES (TASKS.md T4.1, PRD.md FR-6).
 - The engine's final-row 'eod' trade represents a still-open position. Order
   actions come from the engine/tracked-position diff: BUY/SHORT entries,
   BUY+COVER or SHORT+SELL reversals, and SELL/COVER for N-bar or force exits.
-  Stop/profit exits are left to the existing broker bracket.
+  Reversals use independent position-size Day exit and GTD entry orders with a
+  position-size bracket. Stop/profit exits are left to the existing broker bracket.
 - Every dbFlushEveryMin minutes, the last dbFlushLookbackMin minutes of bars,
   excluding the current minute, are upserted from memory to ticker1Min.
 - Actual IB execution events are stored idempotently in the configured MariaDB
@@ -65,9 +67,10 @@ at the last completed bar's close (Day TIF). No new entries from then to the
 weekend.
 
 Outputs (config `Live Trade`.outputFolder):
-  S4003_live_signals.log     - 16-column PLACE_ORDER/FILL_ORDER/CANCELLED_ORDER
-                               CSV with a fresh reqMktData bid/ask snapshot per
-                               record; legacy/old-header files are rotated
+  S4003_live_signals.log     - 17-column PLACE_ORDER/FILL_ORDER/CANCELLED_ORDER
+                               CSV with parentOrderId on fills and a fresh
+                               reqMktData bid/ask snapshot per record;
+                               legacy/old-header files are rotated
   S4003_doTrade0_debug.log   - doTrade0/IB order debug log
   trade_debug.log            - always-on operational events and order details;
                                isDebug=true adds per-new-bar OHLCV/signals and
@@ -122,8 +125,8 @@ SIGNAL_LOG_NAME = "S4003_live_signals.log"
 SIGNAL_LOG_FIELDS = (
     "dateTime", "programName", "symbolName", "signalName", "type",
     "limitPrice", "stopLossPrice", "profitTakePrice", "numContracts",
-    "returnCode", "fillPrice", "commission", "orderId", "execId",
-    "bidPrice", "askPrice")
+    "returnCode", "fillPrice", "commission", "orderId", "parentOrderId",
+    "execId", "bidPrice", "askPrice")
 DOTRADE0_LOG_NAME = "S4003_doTrade0_debug.log"
 DEBUG_LOG_NAME = "trade_debug.log"
 _ENV_PATH = _ROOT / "VS_0002_config" / ".env"
@@ -481,7 +484,7 @@ class S4003LiveTrade:
                               limit_price=None, stop_loss_price=None,
                               profit_take_price=None, num_contracts=None,
                               return_code=None, fill_price=None, commission=None,
-                              order_id=None, exec_id=None):
+                              order_id=None, parent_order_id=None, exec_id=None):
         if ibAutotrade.is_ib_callback_context():
             raise RuntimeError("signal-log quote capture must run outside IB callbacks")
         bid_price, ask_price = self._get_signal_quote(record_type)
@@ -499,6 +502,7 @@ class S4003LiveTrade:
             "fillPrice": fill_price,
             "commission": commission,
             "orderId": order_id,
+            "parentOrderId": parent_order_id,
             "execId": exec_id,
             "bidPrice": bid_price,
             "askPrice": ask_price,
@@ -1142,7 +1146,8 @@ class S4003LiveTrade:
             strategyS4003.entry_limit_atr_frac,
             strategyS4003.entry_price_mode == "limit",
             strategyS4003.commission_per_trade, strategyS4003.point_value,
-            strategyS4003.num_contracts, strategyS4003.initial_capital)
+            strategyS4003.num_contracts, strategyS4003.initial_capital,
+            simulate_stop_profit=False)
         return trades
 
     def evaluate_latest_bar(self):
@@ -1511,7 +1516,13 @@ class S4003LiveTrade:
         order = trade.order
         legs = list(legs or [])
         parent_id = getattr(order, "parentId", 0) or 0
-        if parent_id and "BUY" in legs:
+        action = str(getattr(order, "action", "")).upper()
+        tif = str(getattr(order, "tif", ""))
+        if not parent_id and tif == "Day" and action == "BUY" and "COVER" in legs:
+            signal_name = "COVER"
+        elif not parent_id and tif == "Day" and action == "SELL" and "SELL" in legs:
+            signal_name = "SELL"
+        elif parent_id and "BUY" in legs:
             signal_name = "SELL"
         elif parent_id and "SHORT" in legs:
             signal_name = "COVER"
@@ -1522,7 +1533,7 @@ class S4003LiveTrade:
         elif legs:
             signal_name = legs[0]
         else:
-            signal_name = "BUY" if str(getattr(order, "action", "")).upper() == "BUY" else "SELL"
+            signal_name = "BUY" if action == "BUY" else "SELL"
 
         quantity = getattr(order, "totalQuantity", None)
         if quantity is None:
@@ -1858,6 +1869,8 @@ class S4003LiveTrade:
         self.position = actual_position
         self._position_reconciliation_required = False
         if request is None:
+            if actual_position == 0 and not pending_parent and self.open_trade is not None:
+                self._adopt(None)
             return True
 
         target = request.position_after
@@ -1881,7 +1894,7 @@ class S4003LiveTrade:
 
         if not failed_entry_confirmed_flat:
             self.open_trade = _thaw_trade(request.open_trade_after)
-        self.position = target
+        self.position = actual_position
         self.unresolved_order = None
         self.order_mismatch_blocks_entries = False
         self.write_debug_log(
@@ -2008,7 +2021,8 @@ class S4003LiveTrade:
                 "BUY" if record["side"] == "BOT" else "SELL", "FILL_ORDER",
                 date_time=execution_time, num_contracts=record["quantity"],
                 fill_price=record["price"], commission=commission,
-                order_id=record["orderId"], exec_id=exec_id)
+                order_id=record["orderId"],
+                parent_order_id=record["parentOrderId"], exec_id=exec_id)
             self.logged_execution_ids.add(exec_id)
             if commission is None:
                 self.write_debug_log(
@@ -2051,6 +2065,8 @@ class S4003LiveTrade:
         if order_id_value is None:
             order_id_value = trade.order.orderId
         order_id = int(order_id_value)
+        parent_id = int(getattr(getattr(trade, "order", None), "parentId", 0) or 0)
+        parent_order_id = parent_id or order_id
         execution_time = getattr(execution, "time", None) or getattr(fill, "time", None)
         when = (pd.Timestamp.now(tz="UTC") if execution_time is None
                 else pd.Timestamp(execution_time))
@@ -2077,6 +2093,7 @@ class S4003LiveTrade:
             "strategy": "S4003",
             "ticker": ticker,
             "orderId": order_id,
+            "parentOrderId": parent_order_id,
             "execId": exec_id,
             "executionTimeUtc": when.tz_localize(None).to_pydatetime(),
             "side": str(getattr(execution, "side", "")),

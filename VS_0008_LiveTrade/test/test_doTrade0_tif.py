@@ -4,8 +4,8 @@ test_doTrade0_tif.py
 Offline tests for the FR-6 per-leg time-in-force rules in doTrade0:
 entry parent (incl. reversal entry leg) GTD with goodTillDate = parent placement
 time + orderTimeoutSec in IB's UTC format, bracket stop/profit children always
-GTC, plain sell/cover exits Day. AutoTrade/IB are stubbed - no IB connection,
-no real orders.
+GTC, plain sell/cover exits Day. Also covers nearest-tick normalization of
+limit-order prices. AutoTrade/IB are stubbed - no IB connection, no real orders.
 """
 
 import sys
@@ -17,7 +17,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # VS_0008_liveTrade
 
-from ibAutotrade import doTrade0  # noqa: E402
+from ibAutotrade import AutoTrade, doTrade0  # noqa: E402
 
 PRICE = 6000.0
 
@@ -125,9 +125,24 @@ def test_short_gtd_expiry_uses_utc_and_parent_placement_time():
 def test_reversal_parent_gtd_children_gtc():
     at = FakeAutoTrade(position=-1)
     assert call(at, buy=1, cover=1) == 1
-    parent, stop_child, profit_child = at.ib.orders
-    assert parent.action == "BUY" and parent.totalQuantity == 2
+    cover, parent, stop_child, profit_child = at.ib.orders
+    assert cover.action == "BUY" and cover.totalQuantity == 1
+    assert cover.tif == "Day"
+    assert parent.action == "BUY" and parent.totalQuantity == 1
     assert parent.tif == "GTD"
+    assert stop_child.totalQuantity == profit_child.totalQuantity == 1
+    assert stop_child.tif == "GTC" and profit_child.tif == "GTC"
+
+
+def test_short_reversal_has_separate_day_exit_and_gtd_entry():
+    at = FakeAutoTrade(position=1)
+    assert call(at, sell=1, short=1) == 1
+    sell, parent, stop_child, profit_child = at.ib.orders
+    assert sell.action == "SELL" and sell.totalQuantity == 1
+    assert sell.tif == "Day"
+    assert parent.action == "SELL" and parent.totalQuantity == 1
+    assert parent.tif == "GTD"
+    assert stop_child.totalQuantity == profit_child.totalQuantity == 1
     assert stop_child.tif == "GTC" and profit_child.tif == "GTC"
 
 
@@ -147,3 +162,32 @@ def test_plain_cover_exit_is_day():
     at = FakeAutoTrade(position=-2)
     assert call(at, cover=1) == 1
     assert at.ib.orders[0].tif == "Day"
+
+
+@pytest.mark.parametrize(
+    ("price", "expected"),
+    [
+        (7160.838994219157, 7160.75),
+        (7253.452663861713, 7253.50),
+        (7228.208042462907, 7228.25),
+        (7160.75, 7160.75),
+    ],
+    ids=("order-292-nearest-down", "order-264-nearest-up",
+         "order-284-nearest-up", "already-aligned"),
+)
+def test_nearest_tick_rounding(price, expected):
+    assert AutoTrade.get_nearest_round_to_price(price, 0.25, 1) == pytest.approx(expected)
+
+
+def test_order_292_short_limit_parent_is_tick_aligned():
+    at = FakeAutoTrade(position=0)
+    result = doTrade0(
+        at, SimpleNamespace(symbol="ES", conId=123),
+        0, 0, 1, 0,
+        7161.838994219157, 7166.605976876627, 7150.71603468506,
+        1, 2500, True, False, 4, 4, 1, orderTimeoutSec=300)
+
+    assert result == 1
+    parent = at.ib.orders[0]
+    assert parent.lmtPrice == pytest.approx(7160.75)
+    assert parent.lmtPrice % 0.25 == pytest.approx(0)

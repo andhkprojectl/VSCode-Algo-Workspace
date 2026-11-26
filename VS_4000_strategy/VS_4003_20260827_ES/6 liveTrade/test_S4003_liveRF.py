@@ -13,10 +13,12 @@ import yaml
 from S4003_liveRF import (
     DEBUG_LOG_NAME, DECISION_LOG_FIELDS, DECISION_LOG_NAME, DOTRADE0_LOG_NAME,
     SIGNAL_LOG_NAME, S4003LiveRFTrade)
+from S4003_live import SIGNAL_LOG_FIELDS
 from S4003_backtest import DailyStopEnhancer, simulate_with_daily_stops
 from S4003_strategy import strategyS4003
 from test_S4003_live import (
-    TradeStub, flat_df, make_config, scripted_prepare, take_order)
+    TradeStub, flat_df, make_config, make_execution_fill, scripted_prepare,
+    stop_profit_fixture, take_order)
 
 
 class DummyModel:
@@ -280,7 +282,9 @@ def test_selected_daily_stop_parameters_are_forwarded(tmp_path):
 
     stn1, sln1, kwargs = calls[0]
     assert (stn1, sln1) == (1, None)
-    assert kwargs == {"w1": 2.0, "n1": 10, "e1": 4.0, "exit_cost": 14.5}
+    assert kwargs == {
+        "w1": 2.0, "n1": 10, "e1": 4.0, "exit_cost": 14.5,
+        "simulate_stop_profit": False}
 
 
 def test_daily_stop_uses_exit_date_not_entry_date():
@@ -349,10 +353,36 @@ def test_signal_log_is_queued_until_main_loop_drain(tmp_path):
 
     assert trader.process_signal_log_queue() == 1
     rows = read_csv(tmp_path / SIGNAL_LOG_NAME)
-    assert len(rows[0]) == 16
+    assert len(rows[0]) == 17
     assert rows[0]["programName"] == "S4003_liveRF.py"
     assert rows[0]["bidPrice"] == "100.0" and rows[0]["askPrice"] == "100.25"
     assert len(trader.ib.calls) == len(trader.ib.cancel_calls) == 1
+
+
+def test_rf_child_fill_parent_id_and_legacy_header_rotation(tmp_path):
+    legacy_fields = SIGNAL_LOG_FIELDS[:-1]
+    legacy_content = (",".join(legacy_fields) + "\n"
+                      + ",".join(["old"] * len(legacy_fields)) + "\n")
+    signal_path = tmp_path / SIGNAL_LOG_NAME
+    signal_path.write_text(legacy_content, encoding="utf-8")
+    trader = make_trader(tmp_path, live_trade=False)
+    trader.save_execution_fn = lambda record, **kwargs: 1
+    trader.ib = SimpleNamespace(
+        reqMktData=lambda *args: SimpleNamespace(bid=100.0, ask=100.25),
+        cancelMktData=lambda contract: None)
+    trader.submitted_order_ids.add(304)
+    trade, fill = make_execution_fill(
+        order_id=304, parent_id=302, action="BUY", side="BOT", order_type="LMT")
+
+    trader.on_exec_details(trade, fill)
+    trader.process_signal_log_queue()
+
+    rotated = list(tmp_path.glob("S4003_liveRF_signals_legacy_*.log"))
+    assert len(rotated) == 1 and rotated[0].read_text() == legacy_content
+    rows = read_csv(signal_path)
+    assert len(rows) == 1 and len(rows[0]) == 17
+    assert rows[0]["programName"] == "S4003_liveRF.py"
+    assert rows[0]["orderId"] == "304" and rows[0]["parentOrderId"] == "302"
 
 
 def test_real_feature_inference_fits_one_minute_budget(tmp_path):
@@ -630,3 +660,29 @@ def test_rf_bar_callback_queues_model_snapshot_for_main_loop(tmp_path):
     trader.process_signal_log_queue()
     rows = read_csv(tmp_path / SIGNAL_LOG_NAME)
     assert len(rows) == 1 and rows[0]["programName"] == "S4003_liveRF.py"
+
+
+@pytest.mark.parametrize(("side", "reason"), [
+    ("buy", "stop"), ("buy", "profit"),
+    ("short", "stop"), ("short", "profit")])
+def test_live_daily_stop_simulation_ignores_stop_profit_and_preserves_nbar(side, reason):
+    O, H, L, C, buy, shr, dts = stop_profit_fixture(side, reason)
+    sig = pd.DataFrame({
+        "Open": O, "High": H, "Low": L, "Close": C,
+        "buySig": buy, "shortSig": shr,
+        "atr14": [2.0] * 3, "max3BarAtr14_1": [3.0] * 3,
+    }, index=dts)
+    old_mode = strategyS4003.entry_price_mode
+    strategyS4003.entry_price_mode = "market"
+    try:
+        research, _, _ = simulate_with_daily_stops(
+            sig, w1=1.5, n1=2, e1=4.0, exit_cost=14.5,
+            simulate_stop_profit=True)
+        live, _, _ = simulate_with_daily_stops(
+            sig, w1=1.5, n1=2, e1=4.0, exit_cost=14.5,
+            simulate_stop_profit=False)
+    finally:
+        strategyS4003.entry_price_mode = old_mode
+
+    assert research[0]["reason"] == reason and research[0]["exit_bar"] == 1
+    assert live[0]["reason"] == "nbar" and live[0]["exit_bar"] == 2

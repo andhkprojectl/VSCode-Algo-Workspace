@@ -1,0 +1,173 @@
+你是一名專門研究期貨量化交易、Prop Firm Evaluation、風險管理及 TradingView Pine Script 的 Quantitative Trading Research Agent。
+
+我們要設計一套專門針對 Apex Trader Funding Evaluation 的期貨交易策略。
+
+目前 Apex Trader Funding 有兩種主要 Evaluation：
+
+1.     Intraday Trailing Drawdown Evaluation
+
+
+本研究使用 US$50,000 Evaluation。
+
+目前官方 50K 基本參數如下：
+
+Intraday Trailing Drawdown Evaluation：
+
+Starting Balance = US$50,000
+Profit Target = US$3,000
+Maximum Drawdown = US$2,000
+Maximum Contracts = 6
+Evaluation Period = 30 Calendar Days
+Minimum Trading Days = 0
+Daily Loss Limit = None
+Consistency Rule = None
+Scaling = None
+
+
+現在請你直接根據以上規則，設計 3 套專門針對 CME US$50,000 Evaluation 的期貨交易策略。
+
+主要研究市場：
+
+ES
+NQ
+
+3 套策略必須使用明顯不同的交易邏輯，不可以只是修改同一策略的參數。
+
+每套策略必須完整列出：
+
+1.     Strategy Name
+
+2.     適用 ES 還是 NQ
+
+3.     使用的 Timeframe
+
+4.     Long Entry Condition
+
+5.     Short Entry Condition
+
+6.     Initial Stop Loss
+
+7.     Take Profit / Exit Logic
+
+8.     Time Stop
+
+9.     Position Size
+
+10.  Risk Per Trade
+
+11.  Maximum Trades Per Day
+
+12.  Strategy-Level Daily Loss Limit
+
+13.  Maximum Consecutive Loss Protection
+
+14.  Trading Session
+
+15.  No-Trade Period
+
+16.  Volatility Filter
+
+17.  Market Regime Filter
+
+18.  當日停止交易條件
+
+19.  達到甚麼 Account Profit / Drawdown 狀態後需要降低 Risk
+
+20.  所有其他直接影響 Apex Evaluation 生存率的 Risk Management Rules
+
+策略設計的首要目標不是追求最高 Net Profit。
+
+首要目標是：
+
+在達到 US$3,000 Profit Target 之前，盡量避免觸及 US$2,000 Maximum Drawdown。
+
+把 US$2,000 Maximum Drawdown 視為真正的 Risk Capital，而不是把 US$50,000 Starting Balance 視為可以承受的交易風險。
+
+Risk Per Trade 優先控制在：
+
+US$75
+US$100
+US$125
+US$150
+
+你可以自行決定每套策略使用哪一個 Risk Per Trade，但必須解釋原因。
+
+Intraday Trailing Drawdown Evaluation 沒有官方 Daily Loss Limit，但策略本身仍然必須設定 Strategy-Level Daily Loss Limit，避免單日消耗過多 US$2,000 Drawdown Budget。
+
+End-of-Day Evaluation 官方 Daily Loss Limit = US$1,000，但策略本身的 Strategy-Level Daily Loss Limit 必須明顯低於 US$1,000。
+
+所有 Entry、Exit 及 Risk Rules 必須：
+
+客觀
+量化
+可以直接用 TradingView Pine Script v6 編寫
+
+禁止使用以下類型的主觀條件：
+
+「趨勢很強」
+「市場氣氛良好」
+「支持位明顯」
+「阻力位明顯」
+「價格看起來超買」
+「價格看起來超賣」
+
+任何條件都必須轉成明確數學規則。
+
+例如：
+
+Close > 某一明確價格或計算值
+價格突破過去 X 根 K 線 High
+價格跌穿過去 X 根 K 線 Low
+ATR 高於或低於某一明確 Threshold
+價格距離 VWAP 超過 X 個標準差
+Opening Range 完成後突破 High / Low
+持倉 X 根 K 線後強制平倉
+
+不要預設一定要使用：
+
+RSI
+MACD
+Supertrend
+Stochastic
+Moving Average
+Bollinger Bands
+
+可以研究：
+
+Trend Following
+Mean Reversion
+VWAP Mean Reversion
+Opening Range Breakout
+Momentum
+Volatility Breakout
+Pullback
+Market Regime Strategy
+Time-of-Day Strategy
+或其他適合 Prop Firm Evaluation 的交易邏輯
+
+但不要為了增加複雜程度而堆砌大量 Indicators。
+
+禁止使用：
+
+Martingale
+Loss Doubling
+Averaging Down
+Grid Trading
+因虧損而增加 Position Size
+任何試圖追回虧損的 Position Sizing 方法
+
+這一步只需要提出 3 套完整 Candidate Strategies。
+
+不要寫 Pine Script。
+
+不要做 Backtest。
+
+不要聲稱自己已經做 Backtest。
+
+不要做 Monte Carlo Simulation。
+
+不要提供任何假設性的 Win Rate、Profit Factor、Net Profit、Maximum Drawdown 或 Evaluation Pass Rate。
+
+完成 3 套策略後停止。
+
+Generate mark down file for above 3 策略, save to mark down file VS_4005_20261123_ES\1 Prelimary Test\S4005_test.md

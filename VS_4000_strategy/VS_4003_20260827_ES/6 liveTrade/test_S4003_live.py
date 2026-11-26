@@ -26,6 +26,7 @@ from S4003_live import (  # noqa: E402
     S4003LiveTrade, SIGNAL_LOG_NAME, SIGNAL_LOG_FIELDS,
     DOTRADE0_LOG_NAME, DEBUG_LOG_NAME)
 from S4003_strategy import strategyS4003  # noqa: E402
+from S4003_walkforward import _simulate_fast  # noqa: E402
 
 ATR = 2.0          # scripted atr14
 STOP_PT = 3.0      # scripted max3BarAtr14_1
@@ -668,7 +669,7 @@ def test_place_order_csv_schema_and_legacy_rotation(tmp_path):
         reader = csv.DictReader(fh)
         assert reader.fieldnames == list(SIGNAL_LOG_FIELDS)
         rows = list(reader)
-    assert len(rows) == 1 and all(len(row) == 16 for row in rows)
+    assert len(rows) == 1 and all(len(row) == 17 for row in rows)
     row = rows[0]
     assert row["programName"] == "S4003_live.py"
     assert row["symbolName"] == "ES"
@@ -678,7 +679,7 @@ def test_place_order_csv_schema_and_legacy_rotation(tmp_path):
     assert row["profitTakePrice"] == "104.5"
     assert row["numContracts"] == "1" and row["returnCode"] == "1"
     assert row["fillPrice"] == row["commission"] == ""
-    assert row["orderId"] == "42" and row["execId"] == ""
+    assert row["orderId"] == "42" and row["parentOrderId"] == row["execId"] == ""
     assert row["bidPrice"] == row["askPrice"] == ""
     assert pd.Timestamp(row["dateTime"]).tzinfo is not None
 
@@ -727,7 +728,8 @@ def test_friday_flatten_exit_writes_place_order(tmp_path):
 
 
 def make_execution_fill(exec_id="EXEC-1", order_id=42, side="BOT", quantity=1.0,
-                        price=6000.25, when="2025-08-01 14:30", commission=1.25):
+                        price=6000.25, when="2025-08-01 14:30", commission=1.25,
+                        parent_id=0, action=None, order_type=None):
     contract = SimpleNamespace(symbol="ES")
     execution = SimpleNamespace(
         orderId=order_id, execId=exec_id,
@@ -739,7 +741,11 @@ def make_execution_fill(exec_id="EXEC-1", order_id=42, side="BOT", quantity=1.0,
         execution=execution, contract=contract, quantity=quantity, price=price,
         commissionReport=commission_report)
     trade = SimpleNamespace(
-        contract=contract, order=SimpleNamespace(orderId=order_id), fills=[fill])
+        contract=contract,
+        order=SimpleNamespace(
+            orderId=order_id, parentId=parent_id, action=action,
+            orderType=order_type),
+        fills=[fill])
     return trade, fill
 
 
@@ -845,8 +851,8 @@ def test_reversal_captures_a_quote_for_each_placement_leg(tmp_path):
     assert len(ib.quote_calls) == len(ib.cancel_calls) == 2
 
 
-def test_pre_16_column_csv_header_is_rotated(tmp_path):
-    old_fields = SIGNAL_LOG_FIELDS[:-2]
+def test_pre_17_column_csv_header_is_rotated(tmp_path):
+    old_fields = SIGNAL_LOG_FIELDS[:-1]
     old_content = ",".join(old_fields) + "\n" + ",".join(["old"] * len(old_fields)) + "\n"
     signal_path = tmp_path / SIGNAL_LOG_NAME
     signal_path.write_text(old_content, encoding="utf-8")
@@ -879,7 +885,7 @@ def test_unfilled_cancellation_is_logged_once_for_any_terminal_status(tmp_path, 
     row = rows[0]
     assert row["type"] == "CANCELLED_ORDER" and row["signalName"] == "BUY"
     assert row["numContracts"] == "1.0" and row["orderId"] == "42"
-    assert row["execId"] == ""
+    assert row["parentOrderId"] == row["execId"] == ""
     assert (row["bidPrice"], row["askPrice"]) == ("6499.75", "6500.0")
     assert all(row[field] == "" for field in (
         "limitPrice", "stopLossPrice", "profitTakePrice", "returnCode",
@@ -995,10 +1001,66 @@ def test_fill_order_event_driven_partial_dedup_and_dst(tmp_path):
     assert first["fillPrice"] == "6000.25" and second["fillPrice"] == "6001.25"
     assert first["commission"] == "1.25" and second["commission"] == "0.0"
     assert first["orderId"] == second["orderId"] == "42"
+    assert first["parentOrderId"] == second["parentOrderId"] == "42"
     assert first["execId"] == "EXEC-1" and second["execId"] == "EXEC-2"
     assert first["dateTime"] == "2025-08-01 10:30:00-04:00"
     assert first["limitPrice"] == first["stopLossPrice"] == ""
     assert first["profitTakePrice"] == first["returnCode"] == ""
+
+
+@pytest.mark.parametrize(("action", "side"), [
+    ("BUY", "BOT"), ("SHORT", "SLD"), ("SELL", "SLD"), ("COVER", "BOT")])
+def test_parent_fill_writes_own_order_id_as_parent(tmp_path, action, side):
+    trader = make_quote_trader(tmp_path, QuoteIBStub())
+    trader.submitted_order_ids.add(42)
+    trade, fill = make_execution_fill(action=action, side=side)
+
+    trader.on_exec_details(trade, fill)
+    trader.process_signal_log_queue()
+
+    row = signal_rows(tmp_path)[0]
+    assert row["type"] == "FILL_ORDER"
+    assert row["orderId"] == row["parentOrderId"] == "42"
+
+
+@pytest.mark.parametrize(("parent_action", "child_action", "side"), [
+    ("BUY", "SELL", "SLD"), ("SHORT", "BUY", "BOT")])
+@pytest.mark.parametrize(("role", "order_type", "child_id"), [
+    ("stop_loss", "STP", 303), ("profit_take", "LMT", 304)])
+def test_bracket_child_fill_writes_actual_parent_id(
+        tmp_path, parent_action, child_action, side, role, order_type, child_id):
+    trader = make_quote_trader(tmp_path, QuoteIBStub())
+    trader.submitted_order_ids.add(child_id)
+    trade, fill = make_execution_fill(
+        order_id=child_id, parent_id=302, action=child_action, side=side,
+        order_type=order_type)
+
+    trader.on_exec_details(trade, fill)
+    trader.process_signal_log_queue()
+
+    row = signal_rows(tmp_path)[0]
+    assert row["type"] == "FILL_ORDER"
+    assert row["orderId"] == str(child_id)
+    assert row["parentOrderId"] == "302"
+
+
+def test_child_fill_parent_id_survives_deferred_registration(tmp_path):
+    ib = QuoteIBStub()
+    trader = make_quote_trader(tmp_path, ib)
+    trade, fill = make_execution_fill(
+        order_id=304, parent_id=302, action="BUY", side="BOT", order_type="LMT")
+
+    trader.on_exec_details(trade, fill)
+    assert 304 in trader.pending_executions
+    assert not (tmp_path / SIGNAL_LOG_NAME).exists()
+
+    ib.order_trades = [make_order_trade(304, action="BUY", parent_id=302)]
+    trader._register_new_orders(set(), ["SHORT"])
+    trader.process_signal_log_queue()
+
+    row = signal_rows(tmp_path)[0]
+    assert row["orderId"] == "304" and row["parentOrderId"] == "302"
+    assert 304 not in trader.pending_executions
 
 
 def test_fill_order_db_failure_missing_commission_and_late_report(tmp_path):
@@ -1907,6 +1969,48 @@ def test_failed_or_uncertain_entry_preserves_state_and_never_retries(
     assert "ORDER_SUBMISSION_MISMATCH" in (tmp_path / DEBUG_LOG_NAME).read_text()
 
 
+def test_failed_entry_reconciles_to_broker_flat_without_ghost_position(tmp_path):
+    ib = QueueIBStub()
+    stub = ResultTradeStub(0)
+    trader = S4003LiveTrade(
+        make_config(tmp_path, live_trade=True), do_trade_fn=stub)
+    trader.ib = ib
+    trader._take(
+        "BUY", pd.Timestamp("2025-08-01 10:00"),
+        buy=1, sell=0, short=0, cover=0, limit_price=100.0,
+        stop_loss=97.0, profit_take=104.5, new_pos=1)
+
+    trader.process_order_queue()
+    trader.process_order_queue()
+
+    assert len(stub.calls) == 1
+    assert ib.broker_quantity == 0
+    assert trader.position == 0 and trader.open_trade is None
+    assert trader.unresolved_order is None
+    assert not trader.order_mismatch_blocks_entries
+    log = (tmp_path / DEBUG_LOG_NAME).read_text()
+    assert "ORDER_SUBMISSION_MISMATCH" in log
+    assert "ORDER_RECONCILED" in log
+
+
+@pytest.mark.parametrize("action,tif,expected", [
+    ("BUY", "Day", "COVER"),
+    ("BUY", "GTD", "BUY"),
+    ("SELL", "Day", "SELL"),
+    ("SELL", "GTD", "SHORT"),
+])
+def test_reversal_order_mapping_distinguishes_exit_from_entry(
+        tmp_path, action, tif, expected):
+    trader = S4003LiveTrade(make_config(tmp_path, live_trade=True))
+    legs = ["COVER", "BUY"] if action == "BUY" else ["SELL", "SHORT"]
+    trade = SimpleNamespace(
+        order=SimpleNamespace(
+            parentId=0, action=action, tif=tif, totalQuantity=1),
+        orderStatus=SimpleNamespace(remaining=0))
+
+    assert trader._order_signal_and_quantity(trade, legs) == (expected, 1.0)
+
+
 def test_reversal_without_exit_fill_stays_unresolved_until_broker_update(tmp_path):
     ib = QueueIBStub()
     ib.broker_quantity = -1.0
@@ -2053,3 +2157,114 @@ def test_pending_entry_parent_suppresses_queued_entry(tmp_path):
     assert stub.calls == [] and trader.position == 0
     assert trader.last_order_action["doTrade0_rs"] == "PENDING_ORDER"
     assert not (tmp_path / SIGNAL_LOG_NAME).exists()
+
+
+def stop_profit_fixture(side, reason):
+    O = [100.0, 100.0, 100.0]
+    H = [100.5, 100.5, 100.5]
+    L = [99.5, 99.5, 99.5]
+    C = [100.0, 100.0, 100.0]
+    if side == "buy" and reason == "stop":
+        L[1] = 96.5
+    elif side == "buy":
+        H[1] = 104.5
+    elif reason == "stop":
+        H[1] = 103.0
+    else:
+        L[1] = 95.5
+    buy = [int(side == "buy"), 0, 0]
+    shr = [int(side == "short"), 0, 0]
+    dts = pd.date_range("2025-08-01 09:00", periods=3, freq="min")
+    return O, H, L, C, buy, shr, dts
+
+
+@pytest.mark.parametrize(("side", "reason"), [
+    ("buy", "stop"), ("buy", "profit"),
+    ("short", "stop"), ("short", "profit")])
+def test_live_fast_simulation_ignores_stop_profit_and_preserves_nbar(side, reason):
+    O, H, L, C, buy, shr, dts = stop_profit_fixture(side, reason)
+    kwargs = dict(
+        profit_mult=1.5, stop_period1=2, entry_limit_atr_frac=4.0,
+        limit_mode=False, commission_per_trade=14.5, point_value=50.0,
+        num_contracts=1, initial_capital=80000.0)
+
+    research, _ = _simulate_fast(
+        O, H, L, C, [2.0] * 3, [3.0] * 3, buy.copy(), shr.copy(), dts, 0,
+        **kwargs, simulate_stop_profit=True)
+    live, _ = _simulate_fast(
+        O, H, L, C, [2.0] * 3, [3.0] * 3, buy.copy(), shr.copy(), dts, 0,
+        **kwargs, simulate_stop_profit=False)
+
+    assert research[0]["reason"] == reason and research[0]["exit_bar"] == 1
+    assert live[0]["reason"] == "nbar" and live[0]["exit_bar"] == 2
+
+
+@pytest.mark.parametrize(("side", "reason"), [
+    ("buy", "stop"), ("buy", "profit"),
+    ("short", "stop"), ("short", "profit")])
+def test_live_order_flow_ignores_stop_profit_and_still_emits_nbar(tmp_path, side, reason):
+    entry_pos = 150
+    _, H, L, _, buy, shr, _ = stop_profit_fixture(side, reason)
+    df = flat_df()
+    df.iloc[entry_pos + 1, df.columns.get_loc("high")] = H[1]
+    df.iloc[entry_pos + 1, df.columns.get_loc("low")] = L[1]
+    if side == "buy":
+        df.iloc[entry_pos + 2, df.columns.get_loc("high")] = 104.5
+        df.iloc[entry_pos + 2, df.columns.get_loc("low")] = 96.5
+    else:
+        df.iloc[entry_pos + 2, df.columns.get_loc("high")] = 103.0
+        df.iloc[entry_pos + 2, df.columns.get_loc("low")] = 95.5
+    strategyS4003.stop_period1 = 15
+    trader = S4003LiveTrade(
+        make_config(tmp_path, live_trade=False), do_trade_fn=TradeStub(),
+        prepare_fn=scripted_prepare({entry_pos: side}))
+
+    feed(trader, df, entry_pos)
+    assert feed(trader, df, entry_pos + 1) is None
+    assert feed(trader, df, entry_pos + 2) is None
+    assert trader.position == (1 if side == "buy" else -1)
+    action = feed(trader, df, entry_pos + 15)
+
+    assert action["event"] == ("SELL (nbar)" if side == "buy" else "COVER (nbar)")
+    assert action["pos_after"] == 0
+
+
+@pytest.mark.parametrize(("trade_type", "action", "side", "position"), [
+    ("Long", "SELL", "SLD", 1), ("Short", "BUY", "BOT", -1)])
+def test_actual_child_fill_before_nbar_clears_engine_state_on_reconcile(
+        tmp_path, trade_type, action, side, position):
+    ib = QueueIBStub()
+    ib.broker_quantity = float(position)
+    stub = TradeStub()
+    trader = S4003LiveTrade(
+        make_config(tmp_path, live_trade=True), do_trade_fn=stub,
+        save_execution_fn=lambda record, **kwargs: 1)
+    trader.ib = ib
+    trader.position = position
+    entry_dt = pd.Timestamp("2025-08-01 09:00")
+    trader.open_trade = {"type": trade_type, "entry_dt": entry_dt, "entry_bar": 150}
+    trader.submitted_order_ids.add(304)
+
+    partial, partial_fill = make_execution_fill(
+        exec_id=f"PARTIAL-{trade_type}", order_id=304, parent_id=302,
+        action=action, side=side, quantity=0.5, order_type="LMT")
+    trader.on_exec_details(partial, partial_fill)
+    assert trader._reconcile_position_state()
+    assert trader.open_trade is not None and trader.position == position
+
+    final, final_fill = make_execution_fill(
+        exec_id=f"FINAL-{trade_type}", order_id=304, parent_id=302,
+        action=action, side=side, quantity=0.5, order_type="LMT")
+    trader.on_exec_details(final, final_fill)
+    ib.broker_quantity = 0.0
+    assert trader._reconcile_position_state()
+    assert trader.open_trade is None and trader.position == 0
+
+    df = flat_df()
+    trader.prepare_fn = scripted_prepare({150: "buy" if trade_type == "Long" else "short"})
+    trader.bars_df = df.iloc[:166].copy()
+    action = trader.evaluate_latest_bar()
+    trader.process_order_queue()
+
+    assert action is None and trader.position == 0
+    assert stub.calls == []

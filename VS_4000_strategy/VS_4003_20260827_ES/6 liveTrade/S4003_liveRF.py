@@ -413,7 +413,7 @@ class S4003LiveRFTrade(S4003LiveTrade):
         sig["shortSig"] = shr0
         trades, _equity, _in_market = self.simulate_fn(
             sig, self.stn1, self.sln1, w1=self.w1, n1=self.n1, e1=self.e1,
-            exit_cost=self.rf_exit_cost)
+            exit_cost=self.rf_exit_cost, simulate_stop_profit=False)
         return trades
 
     def stop(self):

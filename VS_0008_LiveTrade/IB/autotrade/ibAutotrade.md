@@ -267,8 +267,10 @@ rs = doTrade0(None, contract, True, False, False, False,
 3. Connection parity: `auto_trade=None` auto-connects to the IB Gateway
    (default 4002); failures retry `connect_retries` times and return 0
    without orders; a provided disconnected instance reconnects.
-4. Order-construction parity vs AFL: six order paths (incl. 2×-qty reversal
-   parent with 1×-qty children), entry type per `is_mkt_order`, per-leg TIF
+4. Order-construction coverage: six order paths. Reversals use an independent
+   1× Day exit plus a 1× GTD entry parent with 1× children; this preserves the
+   two strategy legs while preventing IB from expanding children to a combined
+   2× parent quantity. Also verify entry type per `is_mkt_order`, per-leg TIF
    (GTD parent with `goodTillDate` = parent placement + `orderTimeoutSec`,
    freshly calculated per parent in UTC `yyyyMMdd-HH:mm:ss`, GTC bracket
    children, Day exits), limit sign per side, stop/profit rounding directions per

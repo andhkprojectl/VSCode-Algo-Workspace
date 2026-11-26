@@ -319,7 +319,7 @@ def window_metrics(trades):
 def _simulate_fast(O, H, L, C, atr14, max3, buy, shr, dts, start_pos,
                    profit_mult, stop_period1, entry_limit_atr_frac, limit_mode,
                    commission_per_trade, point_value, num_contracts,
-                   initial_capital):
+                   initial_capital, simulate_stop_profit=True):
     """Line-by-line transcription of strategyS4003._simulate (same order of
     operations -> bit-identical trades and equity) running on python lists
     instead of pandas/numpy containers. O/H/L/C/atr14/max3 are lists of
@@ -328,7 +328,8 @@ def _simulate_fast(O, H, L, C, atr14, max3, buy, shr, dts, start_pos,
     before the window start already zeroed (exactly what
     _simulate(trade_start_ts=...) does); start_pos is the number of zeroed
     head bars; dts is the window DatetimeIndex. Returns (trades, equity
-    list); in_market is not computed (callers discard it).
+    list); in_market is not computed (callers discard it). Live trading can
+    disable simulated stop/profit exits while leaving n-bar exits enabled.
     """
     n = len(O)
     ef = entry_limit_atr_frac
@@ -396,12 +397,12 @@ def _simulate_fast(O, H, L, C, atr14, max3, buy, shr, dts, start_pos,
             if v > cur[2]:
                 cur[2] = v                      # mfe = max(mfe, H - fill)
             exit_price = None
-            if (L[i] <= long_stop) or short_force_sell:
+            if (simulate_stop_profit and (L[i] <= long_stop)) or short_force_sell:
                 if short_force_sell:
                     exit_price = O[i]; reason = 'force'; short_force_sell = False
                 else:
                     exit_price = long_stop; reason = 'stop'
-            elif H[i] >= long_profit:
+            elif simulate_stop_profit and H[i] >= long_profit:
                 exit_price = long_profit; reason = 'profit'
             if exit_price is not None:
                 buy[i] = 0      # AFL cancels same-bar entries (Buy[i] = 0)
@@ -445,12 +446,12 @@ def _simulate_fast(O, H, L, C, atr14, max3, buy, shr, dts, start_pos,
             if v > cur_s[2]:
                 cur_s[2] = v
             exit_price = None
-            if (H[i] >= short_stop) or buy_force_cover:
+            if (simulate_stop_profit and (H[i] >= short_stop)) or buy_force_cover:
                 if buy_force_cover:
                     exit_price = O[i]; reason = 'force'; buy_force_cover = False
                 else:
                     exit_price = short_stop; reason = 'stop'
-            elif L[i] <= short_profit:
+            elif simulate_stop_profit and L[i] <= short_profit:
                 exit_price = short_profit; reason = 'profit'
             if exit_price is not None:
                 shr[i] = 0

@@ -1,97 +1,83 @@
 # TASKS — For whole workspace
 
-## Phase 0 — Foundation 
+This file owns workspace-wide implementation tasks and shared live-trading hardening procedures. Strategy task files own concrete strategy paths, commands, implementation evidence and go-live acceptance.
 
-- [x] T0.1 Create `config.yaml` (workspace root): global strategy configuration with section `Ingest` (T6.1). Parameter list per section follows PRD.md T6.1. Never store credentials in config.yaml; credentials stay in `VS_0002_config/.env`.
+## Phase 0 — Foundation
+
+- [x] T0.1 Create `config.yaml` (workspace root): global configuration with section `Ingest` for T1.1. Never store credentials in config.yaml; credentials stay in `VS_0002_config/.env`.
 
 ## Phase 1 — Ingest
-- [x] T1.1 implement `VS_6003_GetMarketDataToDb/1min/ingest.py`: logic and function same as DB_NQ_20250101_20260702_1Min.py. When call function ibMarketData.getAllTypesTicketDataWithTimeFromIB, instead of hard code, move parameters symbolName, startDate, startTime, endDate, endTime, period1, tickerType, isConFuture, futureExpireDate, futureExchange to global configuration file `config.yaml` (workspace root), under section Ingest
 
-## Phase 7 — CLI command py file
+- [x] T1.1 Implement `VS_0006_dataFunc/VS_6003_GetMarketDataToDb/1min/ingest.py` using the existing ingestion program logic. Move symbolName, startDate, startTime, endDate, endTime, period1, tickerType, isConFuture, futureExpireDate and futureExchange from hardcoded values to workspace `config.yaml` under `Ingest`.
 
-- [x] T7.1 Implement `ingest.py`: wrapper for ingest mode. When run this program, actually call `VS_6003_GetMarketDataToDb/1min/ingest.py`, see T6.1
+## Phase 7 — CLI command programs
 
-- [x] T7.2 Implement `backtest.py`: Wrapper for backtesting mode. CLI arguments: `--strategy <id>`, actually call backtest file with folder prefix <id> under under folder VS_4000_strategy. E.g. When run `backtest.py` with parameter --strategy S4003, actually run file `VS_4003_20260827_ES/3 BackTest/S4003_backtest.py`
+- [x] T7.1 Implement `ingest.py` as the wrapper for `VS_0006_dataFunc/VS_6003_GetMarketDataToDb/1min/ingest.py`.
+- [x] T7.2 Implement `backtest.py --strategy <id>` to resolve and run the backtest program for the strategy folder with the matching ID prefix under `VS_4000_strategy`.
+- [x] T7.3 Implement `walkforward.py --strategy <id>` to resolve and run the strategy's walk-forward program.
+- [x] T7.4 Implement `lookAhead.py --strategy <id>` to resolve and run the strategy's look-ahead program.
+- [x] T7.5 Implement `monteCarlo.py --strategy <id>` to resolve and run the strategy's Monte Carlo program.
+- [x] T7.6 Implement `liveTrade.py --strategy <id>` to resolve and run the strategy's configured live variant. Concrete strategy-to-file mappings and direct-run alternatives belong in strategy task files.
 
-- [x] T7.3 Implement `walkforward.py`: Wrapper for walkforward mode. CLI arguments: `--strategy <id>`, actually call walkforward test file with folder prefix <id> under under folder VS_4000_strategy. E.g. When run `walkforward.py` with parameter --strategy S4003, actually run file `VS_4003_20260827_ES/4 Walk Forward Test/S4003_walkforward.py`
+## Phase 8 — Shared Live-Trade Hardening
 
-- [x] T7.4 Implement `lookAhead.py`: Wrapper for lookAhead mode. CLI arguments: `--strategy <id>`, actually call lookAhead test file with folder prefix <id> under under folder VS_4000_strategy. E.g. When run `lookAhead.py` with parameter --strategy S4003, actually run file `VS_4003_20260827_ES/5 OtherTest/S4003_lookAhead.py`
+These tasks define shared behavior and its reference verification. Each strategy task file tracks its own implementing files, test results and paper/go-live status.
 
-- [x] T7.5 Implement `monteCarlo.py`: Wrapper for monteCarlo mode. CLI arguments: `--strategy <id>`, actually call monteCarlo test file with folder prefix <id> under under folder VS_4000_strategy. E.g. When run `monteCarlo.py` with parameter --strategy S4003, actually run file `VS_4003_20260827_ES/5 OtherTest/S4003_monteCarlo.py`
+- [x] T8.1 Implement the shared PRD FR-6 signal/debug logging and quote/cancellation extension:
+    1. Use the 17-column signal CSV schema with `orderId,parentOrderId,execId,bidPrice,askPrice` as the final fields; write the header only for a new file and rotate legacy/pre-17-column files.
+    2. Write PLACE_ORDER after every actual LIVE order call, including failure/exception and scheduled flattening; write separate records for strategy-defined reversal legs and none for OBSERVE or suppressed calls. Preserve exact order arguments and return-code semantics.
+    3. Write one FILL_ORDER per unique execution, using execution events plus reconciliation, actual time/side/quantity/price/commission, and no duplicate fill after a later commission report. Parent BUY/SHORT/SELL/COVER fills use their own `orderId` as `parentOrderId`; stop-loss/profit-taking child fills use the actual IB `parentId` without inference.
+    4. Write one CANCELLED_ORDER per submitted, completely unfilled order later cancelled for any reason, using order-status events plus reconnect reconciliation and de-duplication by orderId. Create no fill/execution-DB record for an unfilled cancellation.
+    5. Immediately before every PLACE/FILL/CANCELLED record, capture a fresh bid/ask through `reqMktData()` on the existing connection. Use bounded waiting and subscription cleanup; unavailable quotes leave fields empty with a debug warning and never suppress or duplicate the required record.
+    6. Keep non-signal events in debug. Operational records, full order arguments/results/IDs, non-stream IB errors and DB failures are always-on; verbose new-bar/callback/execution diagnostics require `isDebug=true` and include offset-aware timestamps, OHLCV, signals, positions and order details.
+    7. Add offline acceptance for schema/rotation, all quote captures and cleanup, placement/fill/cancellation behavior, GTD and non-GTD parent/child cancellations, reconnect reconciliation, duplicate suppression, unavailable quotes, DB failure and debug verbosity.
 
-- [x] T7.6 Implement `liveTrade.py`: Wrapper for liveTrade mode. CLI arguments: `--strategy <id>`, actually call liveTrade test file with folder prefix <id> under under folder VS_4000_strategy. E.g. When run `liveTrade.py` with parameter --strategy S4003, actually run file `VS_4000_strategy/VS_4003_20260827_ES/6 liveTrade/S4003_live.py`
+- [ ] T8.2 Implement the shared PRD FR-6A inference-only RF live pattern; strategy-specific code and acceptance remain in strategy tasks:
+    1. Extend the offline model bundle with symbol, timeframe, training window, creation time, entry-price mode and feature version while retaining model, ordered features, thresholds and selected parameters. Add a startup-fixed `rfModelPath` under `Live Trade`, not a parallel config section.
+    2. Reuse base-live DB/IB stream, rolling bars, orders, reconnect, session/scheduled flattening, execution persistence and OBSERVE. Use separate RF decision/signal/debug/order-debug logs and no nested `IB.sleep()` in callbacks.
+    3. Load/validate one active bundle at startup with single-thread inference; log SHA-256/metadata/parameters and stop before orders on missing, unreadable or mismatched bundles. The bundle owns model-selected parameters/thresholds; periodic reload is limited to gateTake/isDebug where supported.
+    4. On each new bar, prepare rolling history and skip RF when no eligible entry exists. Build the strategy-defined features on the same history, select the completed-signal row, order by model features and call `predict_proba()` once. Apply direction-specific `pWin >= threshold`, with logged RF_UNAVAILABLE fail-open behavior.
+    5. Persist/reapply entry-bar vetoes across rolling evaluations. Apply masks before model-selected engine/daily-stop simulation with ET exit-date counters; preserve entry gates and normal exits.
+    6. Log every accept, veto and unavailable decision with model identity and selected parameters; actual fills continue through shared execution persistence.
+    7. Implement manual promotion: daily DB/hole check and rolling offline training window, target/sample/metadata review, copy only a passing candidate to the active path, retain the previous model on failure, and restart only while flat with no pending orders. No hot reload or mid-trade replacement.
+    8. Cover feature alignment/order/warm-up, incomplete-bar exclusion, thresholds/equality, veto persistence, unavailable fallback, daily stops, invalid models, restart/rollback, logs, frozen-model independent-reference parity and inference latency. Complete base and RF-specific risk/paper acceptance before real-money use.
 
-## Phase 8 — Live Trade Signal Logging
+- [x] T8.3 Extend the live wrapper to support explicit strategy-to-variant mappings:
+    1. A configured RF mapping must select that variant; an absent variant file raises an actionable error and never silently falls back to base. Unrelated strategy mappings remain unchanged and base remains directly runnable where documented.
+    2. Add wrapper tests for variant selection, missing-file failure, unrelated-strategy regression and argv/subprocess forwarding.
+    3. Update README, AGENTS, PRD, architecture and the relevant strategy design/tasks to actual dispatch behavior. Concrete commands and file mappings belong in the strategy task file.
 
-- [x] T8.1 Enhance `VS_4000_strategy/VS_4003_20260827_ES/6 liveTrade/S4003_live.py` and its offline tests according to PRD.md FR-6:
-    1. Extend the signal-log schema from 14 to 16 columns by appending `bidPrice,askPrice` after `execId`; rotate an existing file with an old header before writing the new header.
-    2. After `doTrade0` returns from the requested order placement, including any entry parent and bracket stop-loss/profit-take children, and immediately before writing each `PLACE_ORDER` record, call IB `reqMktData()` for the current contract and append the current bid/ask snapshot to that record.
-    3. Immediately before writing each `FILL_ORDER` record, call IB `reqMktData()` for a fresh current bid/ask snapshot and append it to that record. Quote capture must not suppress or duplicate the fill record.
-    4. Track orders submitted by this strategy and detect an order that was placed, remained completely unfilled, and was later cancelled for any reason, including GTD expiry, program/Friday cancellation, or external/broker cancellation. Use IB order-status events and reconciliation after reconnect; de-duplicate terminal cancellation handling by `orderId`.
-    5. Immediately before writing each cancellation record, call IB `reqMktData()` for current bid/ask. Write one `CANCELLED_ORDER` record per cancelled unfilled order with `dateTime`, `programName`, `symbolName`, `signalName`, `type=CANCELLED_ORDER`, `numContracts`, `orderId`, `execId` (empty because there was no execution), `bidPrice`, and `askPrice`; other shared-schema fields are empty. Do not create a `FILL_ORDER` or `tradeExecution` record for an unfilled cancellation.
-    6. Define bounded quote retrieval and cleanup: do not wait indefinitely or leak market-data subscriptions. If bid/ask is unavailable, leave the unavailable value empty, write a debug warning, and still write the required signal-log record.
-    7. Add offline acceptance coverage for the 16-column schema, quote capture before all three record types, GTD and non-GTD cancellations, bracket-child cancellations, reconnect reconciliation, duplicate-status suppression, unavailable quotes, and legacy-header rotation.
+- [x] T8.4 Implement the shared 14-attempt IB connection/stream recovery policy:
+    1. Use waits `5, 5, 60, 60, 60` seconds between attempts 1-6, then 300 seconds before each of attempts 7-14. The exact 13-wait sequence is `5, 5, 60, 60, 60, 300, 300, 300, 300, 300, 300, 300, 300` seconds.
+    2. Apply one sequence to startup, socket disconnect, `keepUpToDate` cancellation and failed subscription/re-subscription. A failed subscription counts as an attempt; success ends retrying and attempt-14 failure stops immediately without attempt 15 or a final wait.
+    3. Preserve strategy/order state, reconcile executions/order statuses, avoid duplicate orders, and log every failed attempt, scheduled wait and outage start/end. Never retry an IB-rejected order under connection recovery.
+    4. Add deterministic offline tests with fake sleeps for exact delays, success on attempts 7 and 14, attempt-14 exhaustion, subscription failures and startup/mid-session recovery in base and inherited variants. Verify the terminal manual-flatten warning when a position remains open.
+    5. Validate entry into the extended attempts 7-14 phase on paper IB before marking the reference implementation complete. Strategy tasks record the actual evidence; documentation changes alone are insufficient.
 
-- [ ] T8.2 Implement the inference-only RF live variant according to PRD.md FR-6A and VS_4003_design.md FR-4003-6A (code and offline tests implemented; go-live acceptance pending):
-    1. Extend `3 BackTest/S4003_backtest.py`'s model payload with symbol, timeFrame, trainingStart/trainingEnd, createdAt, entryPriceMode and feature-engineering version while retaining its existing model, feature_names, thresholds and best_params. Add `rfModelPath` under the existing `Live Trade` section only; do not create `Live Trade RF`.
-    2. Create `VS_4000_strategy/VS_4003_20260827_ES/6 liveTrade/S4003_liveRF.py` by reusing the base-live DB/IB stream, rolling bars, order/reconnect/session/Friday, execution persistence and OBSERVE paths. Use separate RF signal/decision/debug/doTrade0 logs and avoid nested `IB.sleep()` inside IB callbacks.
-    3. Load and validate the active model once at startup (`model.n_jobs=1`), log its SHA-256 hash/metadata/parameters, and stop before orders on missing, unreadable or semantically mismatched bundles. The bundle owns w1/n1/e1/stn1/sln1/thresholds; periodic reload is limited to gateTake/isDebug.
-    4. On each new bar, run `_prepare` on `lookbackBars`; skip RF when no eligible entry exists. For an eligible entry, build S0001 features on the same rolling history, use completed-signal row `features.iloc[-2]`, order columns by `feature_names`, and make one `predict_proba` call. Apply `pWin >= threshold_long/short`, with `RF_UNAVAILABLE` fail-open logging for missing features/prediction errors.
-    5. Persist and reapply entry-bar veto decisions across rolling evaluations so signals cannot enter late. Apply RF masks before `simulate_with_daily_stops` with model-selected fixed parameters and ET exit-date counters; preserve base gateTake/session/Friday controls and normal exits.
-    6. Write `S4003_liveRF_decisions.log` with the FR-6A schema, plus separate `S4003_liveRF_signals.log` (16-column FR-6 records), `S4003_liveRF_debug.log`, and `S4003_liveRF_doTrade0_debug.log`. Log every accept, veto and unavailable decision with model hash and parameters.
-    7. Implement manual model promotion: daily DB/hole check and rolling Backtest Test window, `python backtest.py --strategy S4003`, target/sample/metadata review, copy a passing candidate to `Live Trade.rfModelPath`, retain the previous model on failure, and restart only while flat with no pending orders. No hot reload or mid-trade model/parameter changes.
-    8. Add `test_S4003_liveRF.py` covering feature alignment/order/warm-up, incomplete-bar exclusion, thresholds/equality, veto persistence, unavailable fallback, daily stops, invalid models, restart/rollback, RF logs, frozen-model parity and inference latency. Complete base acceptance, RF-specific look-ahead/OOS/risk review and paper validation before enabling real-money orders; update AGENTS.md from PLANNED to implemented only after verification.
-
-    **Implementation status:** code/config/trainer metadata complete; 28 RF tests and 66 base-live tests pass. T8.3/T4.10 wrapper dispatch is complete with 4 additional tests (98 total). Remaining before T8.2/T4.9 sign-off or real-money use: operator-promoted active model, base acceptance, RF-specific OOS/look-ahead/Monte Carlo/risk review and paper OBSERVE/order/cleanup validation.
-
-- [x] T8.3 After T8.2 created `S4003_liveRF.py`, update the existing `liveTrade.py` wrapper so `python liveTrade.py --strategy S4003` explicitly runs `VS_4000_strategy/VS_4003_20260827_ES/6 liveTrade/S4003_liveRF.py` instead of `S4003_live.py` (implemented with 4 wrapper tests; 98 tests total with RF/base suites):
-    1. Use an explicit S4003-to-RF mapping; if the RF file is absent, raise an actionable error rather than allowing the existing generic fallback to select `S4003_live.py`. Keep other strategy mappings unchanged and retain direct execution of `S4003_live.py` for the pure-AFL variant.
-    2. Add wrapper tests proving S4003 selects RF, missing RF fails clearly, and unrelated strategy resolution is unchanged. Do not claim the RF command works before T8.2/T8.3 are implemented and verified.
-    3. After implementation/tests, remove the planned caveats from README.md and update AGENTS.md, PRD.md, ARCHITECTURE.md and VS_4003_design.md to the actual dispatch behavior; coordinate with strategy T4.10.
-
-- [x] T8.4 Extend the IB connection/stream retry policy in `S4003_live.py` and the inherited `S4003_liveRF.py` path according to PRD.md FR-6 and VS_4003_design.md rule 15, coordinated with strategy T4.11 (implemented and verified):
-    1. Retain attempts 1-6 with waits of 5, 5, 60, 60, 60 seconds between attempts. After attempt 6 fails, continue with 8 additional attempts (7-14), waiting 300 seconds before each. The exact 13-wait sequence is 5, 5, 60, 60, 60, 300, 300, 300, 300, 300, 300, 300, 300 seconds.
-    2. Apply the same 14-attempt sequence to startup connection, mid-session reconnect and `keepUpToDate` subscription/re-subscription recovery. A failed subscription counts as a failed attempt; success on any attempt ends retrying immediately. Attempt-14 failure stops the program without an attempt 15 or final wait.
-    3. Preserve existing recovery semantics: detect socket/stream loss, preserve strategy/order-tracking state, re-subscribe without reconnect gap backfill, reconcile executions/order statuses, avoid duplicate order dispatch, and log every failed attempt, scheduled wait and outage start/end. Do not retry an IB-rejected order placement under this connection-recovery policy.
-    4. Extend deterministic offline tests with fake sleeps for success on attempts 7 and 14, exhaustion after attempt 14, the exact 13 waits, no final delay/retry, startup and mid-session paths, subscription failure, and preservation/reconciliation behavior. Cover both base live and liveRF without real waiting.
-    5. After implementation and offline tests, perform paper-IB recovery validation entering the extended attempts 7-14 phase, then update the module documentation, AGENTS.md and task/test-count status to actual behavior. Do not mark this task complete from documentation changes alone.
-
-    **Implementation status:** 57 base-live tests and 26 RF tests pass, plus 4 wrapper tests (87 total). On 2026-11-17, an OBSERVE-only paper-IB check used a separate client ID and six controlled subscription failures, then made a real connection/re-subscription on attempt 7/14 with recorded waits 5, 5, 60, 60, 60, 300 seconds. It preserved `trade_start_ts`, performed no reconnect backfill and placed no orders. Full attempt-14 success/exhaustion timing was verified offline with fake sleeps rather than a real 43-minute outage.
-
-
-- [x] T8.5 Replace reconnect-without-backfill with reconnect, repair, validate, then resume in `S4003_live.py` and the inherited `S4003_liveRF.py` path, coordinated with strategy T4.12 (implemented and verified):
+- [x] T8.5 Replace reconnect-without-backfill with reconnect, repair, validate, then resume:
     1. Record the last in-memory bar on socket/stream loss and preserve strategy/order state.
-    2. Reconnect using the implemented 14-attempt schedule; do not treat socket recovery alone as permission to resume entries.
-    3. Before re-subscription or new entries, backfill `[last in-memory bar + 1 minute, previous completed minute]` through the existing startup IB/DB backfill path.
-    4. Merge repaired bars and upsert MariaDB idempotently, preserving ET-naive timestamps, excluding the incomplete current minute and preventing duplicates.
-    5. Validate a complete, chronological, duplicate-free interval consistent with streamed bars; log outage start/end, repaired range and bar count. Retain the separate offline hole-check/repair SOP after outages.
-    6. On incomplete history or repair/persistence failure, log `DATA_GAP_BLOCKS_ENTRIES` with unfilled ranges and suppress new BUY/SHORT entries until repair succeeds. Keep broker brackets, SELL/COVER exits, Friday flatten and recovery active; require an explicit accepted-gap decision for genuinely untradeable intervals.
-    7. Re-subscribe and evaluate only the current just-opened bar, never backfilled historical entries. Preserve `trade_start_ts`, open-position/exit state, execution/order reconciliation and RF veto decisions.
-    8. Add offline tests for interrupted-versus-complete signal parity, duplicate prevention/idempotent writes, incomplete IB history, DB/backfill failure, accepted gaps, blocked-entry safety exits, no backdated orders and RF decision preservation in base live and liveRF. Validate a controlled outage/repair on paper IB before marking complete, then update the module documentation, AGENTS.md and actual task/test counts.
+    2. Reconnect with T8.4; socket recovery alone does not authorize entries.
+    3. Before re-subscription or entries, backfill `[last in-memory bar + 1 minute, previous completed minute]` through the startup IB/DB path.
+    4. Merge and upsert idempotently, preserving ET-naive timestamps, excluding the incomplete minute and preventing duplicates.
+    5. Validate complete, chronological, duplicate-free history consistent with streamed bars; log outage/repair range and count. Retain the offline hole-check SOP after outages.
+    6. On incomplete history or repair/persistence failure, log DATA_GAP_BLOCKS_ENTRIES with unfilled ranges and suppress new BUY/SHORT entries until repaired. Keep brackets, SELL/COVER exits, scheduled flattening and recovery active; use explicit accepted gaps only for confirmed untradeable intervals.
+    7. Re-subscribe and evaluate only the current just-opened bar, never backdated entries. Preserve startup time, position/exit state, execution/order reconciliation and persistent RF decisions.
+    8. Test interrupted-versus-complete parity, duplicate/idempotent handling, incomplete history, DB/backfill failure, accepted gaps, blocked-entry safety exits, no backdated orders and RF preservation. Validate controlled outage/repair and unresolved-gap blocking on paper IB; strategy tasks record evidence and counts.
 
-    **Implementation status:** 66 base-live tests and 28 RF tests pass, plus 4 wrapper tests (98 total). `acceptedDataGaps` supports explicit inclusive ET-naive exchange-halt intervals. On 2026-11-20, an OBSERVE-only paper-IB check used client ID 92: an initial minute-boundary hole stayed blocked, then the scheduled retry repaired two bars and logged `DATA_GAP_RECOVERED`; a separate unresolved two-bar gap kept `DATA_GAP_BLOCKS_ENTRIES` active and suppressed a forced BUY with no order. Offline tests also cover duplicate/incomplete/DB-failure handling, maintenance/weekend scheduling, accepted halts, no backdated orders, periodic retry and RF veto preservation.
+- [x] T8.6 Implement queued main-loop order dispatch and failure-safe position handling:
+    1. IB callbacks only update/evaluate and enqueue immutable requests; never call doTrade0, IB.sleep or blocking quote/order waits. Cover entries, exits, both reversal directions and scheduled flattening.
+    2. Use a lock-protected, de-duplicated FIFO containing bar/event/all order arguments, positions before/intended-after and model identity/parameters when applicable. Process single-flight after callback return, prioritizing safety exits/scheduled flattening over entries.
+    3. Execute doTrade0 on the existing connection from the main loop before corresponding signal-log writes. Add a callback-context guard before accidental direct submission.
+    4. On failure, exception, missing IDs or uncertain submission, do not assign intended position. Preserve last-known state, block entries, reconcile IB positions/open orders/executions and log the mismatch. Never auto-retry; cancellation without a later exit fill remains unresolved.
+    5. Preserve strategy-defined reversal legs/prices/brackets, gate/session/pending/reconnect controls, OBSERVE and no-backdated-order behavior. Discard or ghost-adopt stale/backfilled requests; valid current-bar requests retain their argument snapshot.
+    6. Add callback-aware tests for both reversals, cancellation followed by IB.sleep, no nested calls, queue de-duplication/priority, failed/partial/uncertain submissions, stale requests, scheduled flattening and OBSERVE.
+    7. On paper IB, validate filled reversals in both directions with old-bracket cancellation, actual exit fills, new-bracket/order-ID registration and no unexpected residual positions/orders. Exercise simulated submission failure and broker reconciliation; offline tests alone do not enable real-money use.
+    8. After verification, update shared and strategy documentation, module docstrings and actual task/test counts. Documentation changes alone do not complete this task.
 
+## Status Overview
 
-- [ ] T8.6 Implement queued main-loop order dispatch and failure-safe position handling in `S4003_live.py`, the inherited `S4003_liveRF.py` path and any required `VS_0008_liveTrade/ibAutotrade.py` guard, coordinated with strategy T4.13 (code and offline tests implemented; paper-IB validation pending):
-    1. Refactor IB callbacks to update bars/evaluate strategy and enqueue immutable requests only; never call doTrade0, IB.sleep or blocking quote/order waits inside callbacks. Cover entries, exits, both reversals and Friday flatten.
-    2. Use a lock-protected, de-duplicated FIFO queue containing bar/event/all order arguments/positionBefore/intended positionAfter and liveRF model identity/parameters. Process single-flight after callback return, with safety exits and Friday flatten before new entries.
-    3. Execute doTrade0 on the existing IB connection from the main loop before corresponding signal-log queue writes. Add a defensive guard preventing accidental callback-context submission before any order is placed.
-    4. On failure/exception/missing IDs/uncertain submission, do not assign the intended new position. Preserve last-known state, block new entries, reconcile actual IB positions/open orders/executions and log an operational mismatch. Never auto-retry rejected/uncertain orders; cancellation without a later cover/exit fill remains explicitly unresolved.
-    5. Add offline callback-aware tests for both reversal directions, cancellation followed by IB.sleep, no nested doTrade0, queue de-duplication, exit priority, failed/partial/uncertain submission position handling, stale/backfilled request rejection, Friday flatten and OBSERVE. Cover base live and liveRF without changing existing reversal leg/price semantics.
-    6. On paper IB, validate filled SHORT -> BUY+COVER and filled LONG -> SHORT+SELL with old-bracket cancellation, actual exit fills, new-bracket/order-ID registration and no residual unexpected position/pending orders. Also exercise a simulated submission failure and broker reconciliation. Do not enable real-money use from offline tests alone.
-    7. After verification, update PRD/design/ARCHITECTURE, S4003_live_desc.txt, module docstrings, AGENTS.md and actual task/test counts. Do not mark complete from documentation changes alone.
-
-    **Implementation status:** frozen/deduplicated request queue, main-loop dispatch, callback guard, pending/stale suppression and failure-safe reconciliation are implemented in base live and inherited by liveRF. 79 base-live and 29 RF tests pass (108 total; 112 including wrapper tests). Paper-IB filled reversal and simulated submission-failure validation remain pending; no real-money enablement is implied.
-
-
-## STatus Overview
-| Subsystem  | File | Progress |
-| --- | --- | --- |
-| VS_4003 | [TASKS/VS_4003_tasks.md](TASKS/VS_4003_tasks.md) | 20/24 |
-| VS_4003 liveRF (T8.2 / strategy T4.9) | implemented + 28 RF/66 base offline tests; promoted-model/base acceptance/RF risk review/paper validation pending | code done; go-live pending |
-| liveTrade.py S4003 RF dispatch (T8.3 / strategy T4.10) | implemented + 4 wrapper tests; 98 tests total | 1/1 |
-| VS_4003 extended IB reconnect (T8.4 / strategy T4.11) | implemented + 57 base/26 RF offline tests and controlled paper-IB attempt-7 recovery validation | 1/1 |
-| VS_4003 reconnect repair/validation (T8.5 / strategy T4.12) | implemented + 66 base/28 RF offline tests and paper-IB repair/retry plus unresolved-gap block validation | 1/1 |
-| VS_4003 queued order dispatch (T8.6 / strategy T4.13) | code + 79 base/29 RF offline tests done; paper-IB reversal and submission-failure validation pending | 0/1 |
-| VS_0008_liveTrade (doTrade0 per-leg TIF + orderTimeoutSec) | done in code + offline tests | 1/1 |
-| VS_0006_dataFunc (hole checker for the FR-6 data-completeness SOP) | done in code + offline tests | 1/1 |
+| Subsystem | Status |
+| --- | --- |
+| VS_4003 | See [TASKS/VS_4003_tasks.md](TASKS/VS_4003_tasks.md) for strategy tasks, evidence and pending acceptance (21/24). |
+| VS_0008_liveTrade (`doTrade0` per-leg TIF + orderTimeoutSec) | Code and offline tests done. |
+| VS_0006_dataFunc (FR-6 data-completeness hole checker) | Code and offline tests done. |
