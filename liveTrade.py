@@ -10,6 +10,8 @@ For S4003, `python liveTrade.py --strategy S4003` explicitly runs
 file is an error and never falls back to the pure-AFL base program.
 
 Any extra arguments are forwarded to the strategy live trade program.
+When launched outside the workspace virtual environment, the wrapper re-runs
+itself with the workspace `.venv` Python before loading strategy dependencies.
 """
 
 import argparse
@@ -21,6 +23,23 @@ ROOT = Path(__file__).resolve().parent
 STRATEGY_ROOT = ROOT / "VS_4000_strategy"
 MODE_FOLDER = "6 liveTrade"
 FILE_SUFFIX = "_live.py"
+
+
+def findProjectPython():
+    """Return the workspace virtual-environment Python, if present."""
+    candidates = (
+        ROOT / ".venv" / "Scripts" / "python.exe",
+        ROOT / ".venv" / "bin" / "python",
+    )
+    return next((path for path in candidates if path.is_file()), None)
+
+
+def isCurrentPython(python_path):
+    """Return whether python_path is the interpreter running this wrapper."""
+    try:
+        return Path(sys.executable).samefile(python_path)
+    except OSError:
+        return Path(sys.executable).resolve() == python_path.resolve()
 
 
 def normalizeStrategyId(raw):
@@ -68,6 +87,13 @@ def main():
     ap.add_argument("--strategy", required=True,
                     help="strategy id, e.g. S4003")
     args, extra = ap.parse_known_args()
+    project_python = findProjectPython()
+    if project_python is not None and not isCurrentPython(project_python):
+        print(f"liveTrade.py: switching to project Python {project_python}")
+        rs = subprocess.run(
+            [str(project_python), str(Path(__file__).resolve()), *sys.argv[1:]],
+            cwd=ROOT)
+        sys.exit(rs.returncode)
     try:
         program = findStrategyProgram(args.strategy)
     except FileNotFoundError as e:

@@ -25,8 +25,8 @@ VSCode Algo Workspace/
 ├── walkforward.py                      
 ├── lookAhead.py                        
 ├── monteCarlo.py                       
-├── liveTrade.py                        # CLI wrapper (implemented T8.3): explicitly maps S4003 to S4003_liveRF.py with an actionable missing-RF-file error and no base fallback; base S4003_live.py remains directly runnable
-├── test_liveTrade.py                   # 4 wrapper tests: S4003 RF selection, missing-RF no-fallback error, unrelated strategy regression, main argv/subprocess forwarding
+├── liveTrade.py                        # CLI wrapper (implemented T8.3): auto-selects workspace .venv Python; explicitly maps S4003 to S4003_liveRF.py with an actionable missing-RF-file error and no base fallback; base S4003_live.py remains directly runnable
+├── test_liveTrade.py                   # 6 wrapper tests: project-venv relaunch/no-loop, S4003 RF selection, missing-RF no-fallback error, unrelated strategy regression, main argv/subprocess forwarding
 ├── VS_0001_docs
 │   ├── PRD.md
 │   ├── ARCHITECTURE.md
@@ -132,13 +132,13 @@ VSCode Algo Workspace/
 │   │   │   ├── S4003_lookAhead.py            # look-ahead bias test, verdict CLEAN (TASKS.md T3.1)
 │   │   │   └── S4003_monteCarlo.py           # Monte Carlo over trade P&L, percentile html (TASKS.md T3.2)
 │   │   ├── 6 liveTrade
-│   │   │   ├── S4003_live.py                 # live loop: 6-month MariaDB init + IB gap backfill; keepUpToDate bars -> fixed-parameter _simulate_fast with simulate_stop_profit=False -> immutable order queue -> main-loop doTrade0 on the same IB connection; broker-only stop/profit brackets with n-bar preserved; callback-order guard, failure-safe broker position/order/execution reconciliation and no automatic retry; 8-min bar flush; 17-column PLACE_ORDER/FILL_ORDER/CANCELLED_ORDER CSV with parentOrderId on fills and main-loop reqMktData snapshots; config reload, session gates, Friday flatten, 14-attempt reconnect and data-gap repair; T4.14 parentOrderId and T4.15 broker-authoritative exits offline- and paper-validated (TASKS.md T4.1/T4.4/T4.7/T4.8/T4.11/T4.12/T4.13/T4.14/T4.15/T8.1/T8.4/T8.5/T8.6)
+│   │   │   ├── S4003_live.py                 # live loop: 3-month MariaDB init + IB gap backfill; keepUpToDate bars -> fixed-parameter _simulate_fast with simulate_stop_profit=False -> immutable order queue -> main-loop doTrade0 on the same IB connection; broker-only stop/profit brackets with n-bar preserved; callback-order guard, failure-safe broker position/order/execution reconciliation and no automatic retry; 8-min bar flush; 17-column PLACE_ORDER/FILL_ORDER/CANCELLED_ORDER CSV with parentOrderId on fills and main-loop reqMktData snapshots; config reload, session gates, Friday flatten, 14-attempt reconnect and data-gap repair; T4.14 parentOrderId and T4.15 broker-authoritative exits offline- and paper-validated (TASKS.md T4.1/T4.4/T4.7/T4.8/T4.11/T4.12/T4.13/T4.14/T4.15/T8.1/T8.4/T8.5/T8.6)
 │   │   │   ├── test_S4003_live.py            # 103 offline tests: order mapping/OBSERVE, 17-column logs/parentOrderId/quotes/cancellations, stop/profit crossing followed by n-bar, actual child-fill/broker-flat reconciliation, debug/DB/reconnect/data-gap coverage, plus T8.6 immutable callback queue, both reversals, cancellation+IB.sleep, dedup/priority, stale/pending suppression, failure-safe reconciliation and no retry
 │   │   │   ├── S4003_liveRF.py               # IMPLEMENTED T8.2 code; go-live acceptance pending: subclass of base live with startup-validated rfModelPath bundle + SHA-256, completed-signal-bar S0001 inference only, persistent RF vetoes, simulate_with_daily_stops with simulated stop/profit disabled and n-bar preserved, separate decision/signal/debug/doTrade0 logs, queued non-nested quote capture, model-owned w1/n1/e1 and gateTake/isDebug-only reload (PRD FR-6A)
 │   │   │   ├── test_S4003_liveRF.py          # 34 offline tests: model validation/hash/joblib, feature alignment/order, thresholds, frozen replay, persistent vetoes, RF_UNAVAILABLE, daily stops, config ownership, queued quotes/order model snapshots, 17-column parentOrderId logging/header rotation, stop/profit crossing followed by n-bar, real feature latency, trainer metadata, retry and reconnect/data-gap preservation
 │   │   │   └── L4003_1_randomForest_glm.txt  # SUPERSEDED tombstone for base live only: S4003_live.py loads no RF model; separate liveRF inference is implemented under PRD FR-6A/T8.2 with go-live acceptance still pending
 │   │   └── config.yaml                       # local strategy configuration (TASKS.md T0.1)
-│   └── VS_4004_20260204_NVDA           # NVDA intraday strategy family
+│   ├── VS_4004_20260204_NVDA           # NVDA intraday strategy family
 │       ├── 1 Prelimary Test
 │       │   ├── plan-nvdaFeatureAnalysis.prompt.md
 │       │   ├── prompt_backtest_S8001.md            # backtest requirement
@@ -160,8 +160,23 @@ VSCode Algo Workspace/
 │       ├── 6 liveTrade                     # (empty - reserved)
 │       ├── config.yaml                     # local strategy configuration
 │       └── readMe.txt
+│   └── VS_4006_20261128_MarkSix1     # Mark Six research prediction; no IB/order flow or root live wrapper
+│       ├── 1 Prelimary Test          # S4006 source prompts
+│       ├── 2 Strategy
+│       │   ├── S4006_strategy.py     # strategyS4006, strict DB/cutoff/features, causal OOS ensemble, candidates and evaluation
+│       │   └── S4006_mechanisms.py   # M1-M10 mechanisms; NumPy ensemble optimizer; M6 defaults to sklearn hist (LightGBM optional)
+│       ├── 6 liveTrade
+│       │   ├── S4006_live.py         # direct --draw_id/--output_num/-n CLI; optional --evaluate research report
+│       │   └── test_S4006_live.py    # CLI output/error tests
+│       ├── config.yaml               # poolSize=49 for current history, model/evaluation parameters; no credentials
+│       └── test_S4006_strategy.py    # data/cutoff/all-mechanism/ensemble/candidate/evaluation tests
 ├── VS_0008_liveTrade
 │   ├── ibAutotrade.py              # doTrade0: IB bracket-order trading (port of autoTrade.afl doTrade00)
+│   ├── futu
+│   │   ├── futuAutotrade.py          # Futu OpenD doTrade0: trade-only contexts, supervised groups/OCO/timeouts; REAL acceptance pending
+│   │   ├── test_futuAutotrade.py     # 39 offline fake-context tests; no OpenD/quote/paper/real orders
+│   │   ├── phase5_paper_validation.py # SIMULATE-only manual market/limit DAY harness with exact-ID cleanup
+│   │   └── futu_prompt1.txt         # original Futu documentation requirement
 │   ├── IB
 │   │   ├── displayIBLiveInfo.py    # display IB live info (see displayLiveInfo.txt)
 │   │   ├── displayLiveInfo.txt     # description for displayIBLiveInfo.py
@@ -182,9 +197,12 @@ VSCode Algo Workspace/
 - Walk-forward: `walkforward.py`, see TASKS.md Phase T7.3
 - Other Test (Look Ahead): `lookAhead.py`, see TASKS.md Phase T7.4
 - Other Test (MonteCarlo): `monteCarlo.py`, see TASKS.md Phase T7.5 
-- live trade RF wrapper (implemented T8.3; go-live acceptance pending): `python liveTrade.py --strategy S4003` explicitly selects `S4003_liveRF.py` rather than `S4003_live.py`, with an actionable missing-file error and no base fallback; model comes from `Live Trade.rfModelPath` after daily offline training/manual promotion (PRD FR-6A)
+- live trade RF wrapper (implemented T8.3; go-live acceptance pending): `python liveTrade.py --strategy S4003` automatically re-runs with workspace `.venv` Python when needed, then explicitly selects `S4003_liveRF.py` rather than `S4003_live.py`, with an actionable missing-file error and no base fallback; model comes from `Live Trade.rfModelPath` after daily offline training/manual promotion (PRD FR-6A)
 - live trade RF direct (implemented T8.2): `python "VS_4000_strategy/VS_4003_20260827_ES/6 liveTrade/S4003_liveRF.py"`; requires the same validated operator-promoted model
 - base live trade (existing pure-AFL direct command only): `python "VS_4000_strategy/VS_4003_20260827_ES/6 liveTrade/S4003_live.py"`; the S4003 wrapper no longer selects base after T8.3
+- S4006 Mark Six research prediction (direct only, no IB/orders): `python "VS_4000_strategy/VS_4006_20261128_MarkSix1/6 liveTrade/S4006_live.py" --draw_id 2026125N --output_num 8 -n 10`; append `--evaluate` with `--output_num 6 -n 1` for the causal walk-forward report. Current research verdict: NO_PREDICTIVE_EDGE
+- Futu offline adapter tests: `python -m pytest VS_0008_liveTrade/futu/test_futuAutotrade.py -q`; 39 fake-context tests, no OpenD/orders.
+- Futu SIMULATE-only manual paper harness: `python VS_0008_liveTrade/futu/phase5_paper_validation.py --output "C:/Project/ProjectLife/VSCode Algo Workspace DataFile/trade_log/futu_phase5/paper_validation_20261207.json"`; use only during paper trading hours, inspect zero final exposure/working test orders. Open-session acceptance and REAL approval remain pending; no root wrapper selects Futu.
 
                
 

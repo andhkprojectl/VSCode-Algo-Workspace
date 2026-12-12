@@ -1,0 +1,4 @@
+please generate python file VS_6007_GetMarkSixDataToDb\F6007_loadMarkSixCsvToDb.py. Do follow
+- read file C:\Project\ProjectLife\VSCode Algo Workspace DataFile\csvExcelAll\hkjc_marksix_results_VS_6007_20261128 V3.csv
+- insert all data to table HKMarkSix in db database IBDb, schema IBTradingDb, user ibUser1. Database detail refer to files in folder VS_0007_dbAndFile\mariabDB
+- If table not exists, create table

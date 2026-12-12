@@ -1,0 +1,80 @@
+1. Develop a new strategy 4007
+2. Parent folder of strategy 4007 is VS_4000_strategy/VS_4007_2026112_ES
+3. file structure
+	- VS_4007_2026112_ES\1 Prelimary Test: temp or testing files
+	- VS_4007_2026112_ES\2 Strategy\S4007_strategy.py: core strategy class
+	- VS_4007_2026112_ES\3 BackTest\S4003_backtest.py: perform backtest test
+	- VS_4007_2026112_ES\4 Walk Forward Test\S4003_walkforward.py: perform walkforward test
+	- VS_4007_2026112_ES\5 OtherTest\S4003_lookAhead.py: test no load ahead issue
+	- VS_4007_2026112_ES\5 OtherTest\S4003_monteCarlo.py: perform Monte Carlo test
+	- VS_4007_2026112_ES\config.yaml
+3. Description of stragtegy program and logic
+	- file VS_4007_2026112_ES\2 Strategy\S4007_strategy.py
+	- target symbol CME future ES
+	- time frame 1 minute
+	- data from mariadb,  Database IBDb, user login ibUser1, table ticker1min, ticker field = 'ES'
+	- follows PRD.md FR-2 Strategy Framework description
+	- need to generate both buy and short signal
+	- buy and short signal logic
+		- make use of Kalman RSI indicator
+		- combine with Kalman RSI, try mix with other indicator like MACD, line regression slope, etc
+		- try different parameters to indicator
+		- if current bar has buy or short signal, buy or short at next bar and price is next bar open price
+	- sell and cover logic after buy or short
+		- must perform sell or cover within n bars, try different n values like 30, 40, 50, 60. n must not exceed 60
+		- try below sell or cover logics:
+			- try 4 values 8/10/12/16, define as x bars. rsi of close price 14 periods define as rsi14. Suppose rsi14 value of  buy or short signal bar is rsi14_1. After x bar from buy and short signal. Value of rsi14 is rsi14_2. if rsi14_2 <= rsi14_1, sell or cover immedidately. If rsi14_2 > rsi14_1, rsi14_1 = rsi14_2. check every bar starting from this bar, new bar rsi14 is rsi14_2, compare to previous bar rsi14_1
+			- retry above sell or cover logic, using Kalman RSI instead of normal rsi
+			- try 
+		- if current bar has sell or cover, sell or cover at next bar and price is next bar open price
+	- stop loss logic
+		- define atr15 as ATR close price last 15 periods exclude current bar. 
+			- for buy, stop price is buy price - 1.5 or 2 * atr15
+			- for short, stop price is short price + 1.5 or 2 * atr15
+	- Initial Capital:USD40000
+	- commission dollars set in configration file
+	- perform random forest or logistic regression to enhance above trading logic sharpe ratio, assume constant annual net profit % is 3%
+	- trading rule
+		- make sure strategy do not have lood ahead issue
+		- if buy or short at a bar, allow stop loss at the same bar
+		- if there is buy open position, not yet sell and there is a new buy signal, ignore this buy signal. if there is a short signal, place a sell signal and then a short signal, i.e. for live trade, place 2 sell signal order
+		- if there is short open position, not yet cover and there is a new short signal, ignore this short signal. if there is a buy signal, place a cover signal and then a buy signal, i.e. for live trade, place 2 buy signal order
+		- buy or short only 1 contract
+		- No partial sell or cover, each sell or cover close all open positions
+	- Trading hour
+		- for CME ES future, trade from every week Monday 18:00 to Friday 17:00.
+		- Do not open new position on Sat and Sun
+	- Follow instructions in PRD.md. section "FR-2 Strategy Framework"
+
+3. backtest
+	- file VS_4007_2026112_ES\3 BackTest\S4003_backtest.py
+	- Follow instructions in PRD.md. section "FR-3 Backtesting"
+4. walkforward test
+	- VS_4007_2026112_ES\4 Walk Forward Test\S4003_walkforward.py
+	- Follow instructions in PRD.md. section "FR-3 Backtesting"
+5. other test
+	- VS_4007_2026112_ES\5 OtherTest\S4003_lookAhead.py
+	- VS_4007_2026112_ES\5 OtherTest\S4003_monteCarlo.py
+	- Follow instructions in PRD.md. section "FR-5 Other Test"
+
+6. live trading	
+	- do not implemnt at this momemnt
+
+8. configuration
+	- Follow instructions in PRD.md. section "FR-7 Configuration"
+	- No need to update configuration for Ingest
+9. Limiation:
+	- AI can only access below 2 folders. Other folder cannot access
+		- C:\Project\ProjectLife\VSCode Algo Workspace
+		- C:\Project\ProjectLife\VSCode Algo Workspace DataFile
+10. Acceptance Criteria:
+	- strategy acceptance including backtest, walkforward test, etc. Follow 4. Follow instructions in PRD.md. section "Acceptance Criteria"
+	
+For above requirement develop 2 files
+- VS_0001_docs\VS_4007_design.md: include above requirement design
+- VS_0001_docs\TASKS\VS_4007_task.md: break down above tasks to fullfil requirement design
+
+Do not create program at this moment
+
+Refer to VS_4003_design.md and TASKS\VS_4003_task.md as reference
+	

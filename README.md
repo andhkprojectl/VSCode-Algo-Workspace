@@ -117,6 +117,62 @@ order dispatch. Enable orders only after base and RF-specific acceptance checks,
 including OOS/look-ahead/risk review and paper validation, and use paper ports
 before live ones.
 
+## Futu OpenD order adapter
+
+`VS_0008_liveTrade/futu/futuAutotrade.py` provides the Futu `doTrade0` adapter.
+It uses `futu-api==10.12.7208`, caller-supplied prices/tick, trade contexts only,
+and no market-data subscription or quote API. Entries require an explicitly
+persistent `AutoTrade(supervised=True)` caller that repeatedly invokes
+`supervise_once()`.
+
+Run the offline suite:
+
+```
+python -m pytest VS_0008_liveTrade/futu/test_futuAutotrade.py -q
+```
+
+The SIMULATE-only manual paper harness is:
+
+```
+python VS_0008_liveTrade/futu/phase5_paper_validation.py --output "C:/Project/ProjectLife/VSCode Algo Workspace DataFile/trade_log/futu_phase5/paper_validation_20261207.json"
+```
+
+It selects the unique active US paper futures account, uses one-contract
+market/limit DAY requests on `US.ES2612`, suppresses duplicates, and cleans up
+only exact test order IDs/remarks. Run it only during paper trading hours and
+inspect the final JSON for zero positions/working test orders. The 2026-12-07
+closed-session run was rejected by OpenD and is not order-lifecycle acceptance.
+Native stop/GTC paper validation and REAL trading remain unverified. No existing
+strategy or root wrapper selects Futu automatically.
+
+## S4006 Mark Six research prediction
+
+S4006 is an on-demand, read-only Mark Six prediction program. It does not use IB,
+place orders, or have a root `liveTrade.py` mapping. Run it directly:
+
+```
+python "VS_4000_strategy/VS_4006_20261128_MarkSix1/6 liveTrade/S4006_live.py" --draw_id 2026125N --output_num 8 -n 10
+```
+
+The target draw and all later draws are excluded. Output contains exactly `n`
+unique CSV selections of `output_num` ascending numbers. The implementation uses
+pandas, numpy, scikit-learn, mysql-connector-python, PyYAML and python-dotenv.
+M6 defaults to scikit-learn's `hist` backend, so LightGBM is optional rather than
+required. Ensemble optimization uses NumPy directly and does not import SciPy's
+`minimize`; S4006 has no direct SciPy import. Credentials remain in
+`VS_0002_config/.env`. A full ten-mechanism/300-draw run can take several
+minutes; the verified `.venv` command took about five minutes.
+
+Run the configured 300-draw causal walk-forward research report with:
+
+```
+python "VS_4000_strategy/VS_4006_20261128_MarkSix1/6 liveTrade/S4006_live.py" --draw_id 2026125N --output_num 6 -n 1 --evaluate
+```
+
+The report is written to the S4006 `otherTestResult` folder configured in its
+YAML. Current result: `NO_PREDICTIVE_EDGE`; this is not evidence of betting edge
+or guaranteed winnings. The S4006 suites contain 27 passing offline tests under `.venv`.
+
 ## Strategy id convention
 
 `--strategy <id>` (e.g. `S4003`, case-insensitive) selects the strategy folder

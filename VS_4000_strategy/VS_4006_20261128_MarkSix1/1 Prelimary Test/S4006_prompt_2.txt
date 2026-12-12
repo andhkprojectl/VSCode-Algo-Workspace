@@ -1,0 +1,3 @@
+Please create a mark down file C:\Project\ProjectLife\VSCode Algo Workspace\VS_0001_docs\TASKS\VS_4006_tasks.md
+- According to design file VS_4006_design.md
+- Do not update TASKS.md file

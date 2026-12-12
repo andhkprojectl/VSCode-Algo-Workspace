@@ -1,0 +1,9 @@
+1. please generate mark down file VS_0001_docs\futu_design.md file, requirement below
+    - mark down file generate py program file VS_0008_liveTrade\futu\futuAutotrade.py
+    - convert function doTrade0 from ibAutotrade.py to doTrade0 in futuAutotrade.py
+        - connect to futu OpenD app, place order to futu openD
+        - do not change ibAutotrade.py
+        - generate mark down file first, do not generate futuAutotrade.py 
+2. Please generate TASKS\futu_tasks.md
+    - include detail task to implement task in futu_design.md file
+    

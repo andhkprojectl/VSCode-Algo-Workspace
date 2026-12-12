@@ -20,6 +20,19 @@
 - **Depends on:** Maria Db data and data got from Interactive broker; liveRF additionally depends on a validated `Live Trade.rfModelPath` model bundle and the S0001 feature engineer.
 - **Design:** [VS_0001_docs/VS_4003_design.md](VS_0001_docs/VS_4003_design.md)
 
+### Strategy VS_4006
+- **Role:** Predict the six main Hong Kong Mark Six balls for a requested draw using only earlier draws.
+- **Implementation:** `2 Strategy/S4006_strategy.py` orchestrates data, causal cutoff/features, ensemble evaluation and candidates; `S4006_mechanisms.py` implements M1-M10; `6 liveTrade/S4006_live.py` provides the direct on-demand CLI.
+- **Depends on:** Read-only access to MariaDB `IBTradingDb.HKMarkSix`; no Interactive Brokers connection, root live wrapper mapping or order flow.
+- **Verification/status:** 27 offline tests pass under `.venv`; real future/historical cutoff commands and reproducibility checks pass. The 300-draw causal walk-forward and shuffled control both return `NO_PREDICTIVE_EDGE`.
+- **Design/tasks:** [VS_0001_docs/VS_4006_design.md](VS_4006_design.md), [TASKS/VS_4006_tasks.md](TASKS/VS_4006_tasks.md)
+
+### Futu OpenD execution adapter
+- **Role:** Provide an independent Futu `doTrade0` order-execution adapter without changing the IB path or selecting Futu in any existing strategy.
+- **Implementation:** `VS_0008_liveTrade/futu/futuAutotrade.py` uses trade contexts only, caller prices/tick, exact account/order IDs, monotonic application timeouts, persistent parent/protection/OCO groups, and explicit `supervise_once()` pumping.
+- **Verification/status:** 39 Futu offline tests plus 13 existing IB order-TIF regressions pass. Read-only SIMULATE reconnect/baseline checks pass. The 2026-12-07 market/limit DAY paper run was rejected during non-trading hours with zero accepted orders and zero final exposure/working test orders; open-session lifecycle acceptance and REAL approval remain pending.
+- **Design/tasks:** [futu_design.md](futu_design.md), [TASKS/futu_tasks.md](TASKS/futu_tasks.md)
+
 
 ## 2. Data Model
 
@@ -66,7 +79,7 @@ Implemented RF wrapper (T8.3): `liveTrade.py --strategy S4003` -> `VS_4000_strat
 2. `backtest.py --strategy S4003` -> `S4003_backtest.py` performs the two-phase parameter search and RF training offline, then writes `S4003_4_randomforest_model.pkl` to `Backtest Test.outputFolder`.
 3. Operator reviews the targets/model metadata and promotes the validated candidate to the separate active path configured by `Live Trade.rfModelPath`; a failed candidate leaves the previous active model unchanged.
 4. While flat with no pending orders, operator restarts `6 liveTrade/S4003_liveRF.py`. Startup atomically loads the model, feature names, thresholds, w1/n1/e1 and stn1/sln1 from that bundle.
-5. Each new one-minute bar follows: append stream bar -> `_prepare` on the rolling window -> skip RF when there is no eligible entry -> otherwise build S0001 features through the completed signal bar -> one `predict_proba` call -> long/short threshold veto -> persist/reapply the decision -> `simulate_with_daily_stops` with the saved parameters -> existing reconciliation/`doTrade0`/DB/log paths.
+5. Each new one-minute bar follows: append stream bar -> `_prepare` on the rolling window -> skip RF when there is no eligible entry -> otherwise build S0001 features through the completed signal bar -> one `predict_proba` call -> long/short threshold veto -> persist/reapply the decision -> `simulate_with_daily_stops` with the saved parameters and `simulate_stop_profit=False` -> existing reconciliation/`doTrade0`/DB/log paths. Stop/profit is broker-authoritative; simulated stop/profit crossings do not flatten state or consume n-bar eligibility, while actual broker-flat reconciliation clears adopted engine trades to prevent duplicate exits.
 6. LiveRF never loads the candidate automatically, never trains or searches per bar, and never changes model parameters during an open trade. Detailed requirements are in PRD FR-6A and VS_4003_design.md.
 
 ### Queued order dispatch (T8.6/T4.13; offline- and paper-validated)

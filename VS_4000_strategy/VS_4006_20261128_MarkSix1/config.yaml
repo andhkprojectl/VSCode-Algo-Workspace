@@ -1,0 +1,45 @@
+Strategy:
+  poolSize: 49
+  lowHighCutoff: 24
+  minTrainDraws: 500
+  rollingWindows: [10, 50, 200]
+  sequenceLength: 20
+  randomSeed: 4006
+  mechanisms: [M1, M2, M3, M4, M5, M6, M7, M8, M9, M10]
+  candidatePoolMultiplier: 30
+  maxCandidatePool: 10000
+  structuralWeight: 0.05
+  pairWeight: 0.10
+  frequencyPriorStrength: 100.0
+  hazardPriorStrength: 20.0
+  hierarchyPriorStrength: 30.0
+  logisticC: 0.25
+  randomForest:
+    nEstimators: 60
+    maxDepth: 8
+    minSamplesLeaf: 10
+  gradientBoosting:
+    backend: hist
+    nEstimators: 40
+    learningRate: 0.05
+    maxDepth: 5
+    numLeaves: 15
+    minChildSamples: 30
+  sequenceModel:
+    hiddenSize: 32
+    maxEpochs: 40
+    patience: 5
+    learningRate: 0.001
+  stateSpace:
+    processNoise: 0.0005
+    observationNoise: 0.25
+  anomaly:
+    shortWindow: 50
+    longWindow: 200
+
+Evaluation:
+  oosDraws: 300
+  folds: 3
+  minOosSamples: 60
+  metric: log_loss
+  outputFolder: C:/Project/ProjectLife/VSCode Algo Workspace DataFile/VS_4006_20261128_MarkSix1/otherTestResult

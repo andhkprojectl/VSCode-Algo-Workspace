@@ -40,7 +40,7 @@ WalkForward Test:
 #  analysisEnd: '2026-09-11 23:59:59'
 #  analysisEnd: '2026-10-06 23:59:59'
   analysisStart: '2026-10-01 00:00:00'
-  analysisEnd: '2026-11-13 23:59:59'
+  analysisEnd: '2026-12-31 23:59:59'
   iisDays: 14                   # in-sample window, trading days
   oosDays: 1                    # out-of-sample window, trading days
   oosStepDays: 1                # roll-forward step, calendar days
@@ -70,8 +70,8 @@ WalkForward Test:
 Backtest Test:
   symbolName: ES
   tableName: ticker1Min
-  startDate: '2026-06-01 00:00:00'                 # empty = use DB min datetime for the ticker
-  endDate: '2026-11-30 23:59:59'   # empty = use DB max datetime for the ticker
+  startDate: '2025-12-01 00:00:00'                 # empty = use DB min datetime for the ticker
+  endDate: '2026-12-31 23:59:59'   # empty = use DB max datetime for the ticker
   initCapital: 80000.0
   commissionPerTrade: 14.50
   positionSize: 1

@@ -1,0 +1,54 @@
+please generate mark down file in VSCode Algo Workspace\VS_0001_docs\VS_4006_design.md, design program S4006 strategy
+- include VS_4006_design.md to other md file like PRD.md, similar to VS_4003_design.md. Except file name VS_4006_design.md to PRD.md, all detail of strategy S4006 should include in VS_4006_design.md and not update PRD.md
+- read data to analysis from table HKMarkSix in db database IBDb, schema IBTradingDb, user ibUser1. column detail below
+    - draw_id: id of the draw
+    - draw_year: draw year
+    - draw_number_in_year: id of the draw in HK jockey club
+    - draw_date: date of draw
+    - is_snowball_draw: 1 means special draw with return.  0 means normal draw with normal return
+    - ball_1: 1st ball in draw
+    - ball_2: 2nd ball in draw
+    - ball_3: 3rd ball in draw
+    - ball_4: 4th ball in draw
+    - ball_5: 5th ball in draw
+    - ball_6: 6th ball in draw
+    - extra_ball: 7th ball in draw, if i buy draw include 7th ball, return amount lower than 1st to 6th ball 
+    - total_sales: total amount in HKD people buy in that draw
+- target of this S4006 strategy
+    - get history data of hong kong jockey club mark six data and predict next 6 ball, i.e. ball_1 to ball_6 in next draw 
+- Game of draw of Hong Kong Jockey Club 
+    - Each draw random take ball 1 to 6 and then an extra ball from a total of 48 ball in the pool. 
+    - After take a ball, e.g. ball 1 is number 24, subsequent draw can no longer get number 24
+    - people can buy at least 6 number to 48 numbers each time for a draw
+        - if a person buy 6 number and 6 number match ball_1 to ball_6, win 1st price
+        - if a person buy 6 number and 6 number match ball_1 to ball_5 + extra_ball, win 2nd price
+        - if a person buy 7 number and 6 number match ball_1 to ball_6 + extra_ball, win both 1st price and 2nd price
+        - if 2 people buy same 6 numbers and both match ball_1 to ball_6, 2 people get amount = 1st price amount / 2
+- Detail content in mark down
+    - Develop a py program C:\Project\ProjectLife\VSCode Algo Workspace\VS_4000_strategy\VS_4006_20261128_MarkSix1\6 liveTrade\S4006_live.py
+    - get data from HKMarkSix table, save to a data frame
+    - extend data frame, add more columns in data frame for later analaysis
+        - is_odd: 1 or 0. 1 means sum of ball_1 to ball_6 and divdide by 2, remainder is 1. 0 mean remainder is 0
+        - num_low: ball_1 to ball_6, num of balls <= 24
+        - num_high: ball_1 to ball_6, num of balls > 24
+        - range1_10: ball_1 to ball_6, num of balls range from 1 to 10
+        - range11_20: ball_1 to ball_6, num of balls range from 11 to 20
+        - range21_30: ball_1 to ball_6, num of balls range from 21 to 30
+        - range31_40: ball_1 to ball_6, num of balls range from 31 to 40
+        - range41_50: ball_1 to ball_6, num of balls range from 41 to 50
+    - run program:
+        - cd 
+        - python S4006_live.py --draw_id <predict_draw_id> --output_num <output_num> -n <n>
+            - <predict_draw_id> is the draw id predcit, e.g. <predict_draw_id> is 2026125N, then use all history data before 2026125N to predict result of 2026124N
+            - <output_num>. number of predict number, e.g. <predict_draw_id> is 2026125N and <output_num> is 6, then output is predict 6 numbers, e.g. 1,2,3,4,5,6,. if <output_num> is 8, then output 8 numbers, e.g. 1,2,3,4,5,6,7,8
+            - <n> is number of row return, e.g <output_num> is 8, <n> is 10. then run program show 10 rows, each row with 8 predicted values
+    - Detail analayis
+        - Read history hong kong mark six data and predict next round 6 mark six number, i.e. ball_1 to ball_6
+        - avoid look ahead issue, e.g. run program --draw_id <>, do not use data in or after predict_draw_id
+        - make use all data columns got from DB and and those extend data columns
+        - Provide 10 AI mechanism, machine learning, other other mathematics/statistics mechanism to predict the draw number, below is example can use
+            - Sequence Deep Learning, e.g. LSTM / GRU / Transformer
+            - Tabular Gradient Boosting, LightGBM / XGBoost / Random Forest
+            - State-Space & Bayesian, Extended Kalman Filter (EKF), Bayesian Hierarchical Models
+            - Statistical & Anomaly Tests, Chi-Square (X^2), Mutual Information, Renewal Interarrival Analysis
+            - other mechanism

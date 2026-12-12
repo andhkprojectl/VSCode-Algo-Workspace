@@ -54,7 +54,7 @@ This PRD owns requirements shared by all strategies. A strategy's design documen
 
 - Each strategy has its own backtest program in `3 BackTest`, named `S4XXX_backtest.py`.
 - Run `backtest.py` with the selected strategy.
-- Load bars through `VS_0006_dataFunc/VS_6004_GetDataFromMariaDb/VS_6004_GetDataFromMariaDb.py`.
+- Load bars through the strategy's MariaDB loader using the shared OHLCV/ET timestamp contract. `VS_0006_dataFunc/VS_6004_GetDataFromMariaDb/VS_6004_GetDataFromMariaDb.py` is the reusable helper when selected, not a mandatory import for every strategy-specific loader.
 - Parameters include symbol name, start date, end date and table name.
 - Output root: `C:\Project\ProjectLife\VSCode Algo Workspace DataFile\<strategy folder name>\backTestResult`, unless overridden by the strategy's configured `outputFolder`.
 - The strategy design defines its search algorithm, model artifacts, report file names and reference outputs.
@@ -65,6 +65,18 @@ This PRD owns requirements shared by all strategies. A strategy's design documen
     - `commissionType=1`: commission is `commissionPerTrade` per round-trip trade.
     - `commissionType=2`: commission is `commissionPerTrade * contracts` per round trip.
 - Strategy acceptance uses the baseline defined by its design, not an optimized or model-enhanced research variant. The baseline supplies the acceptance metrics and the trade list/signals used by the other tests.
+
+#### Backtest implementation and model evaluation
+
+- When supported by the strategy, `--config <path>` selects the strategy YAML. Apply Strategy signal/account configuration, load DB credentials through the shared environment contract, and interpret empty backtest start/end dates as the DB minimum/maximum range via `get_db_range`.
+- Compute parameter-independent indicators, shifted entry signals and optional feature matrices once before candidate evaluation. Produce a reference run with the Strategy-section parameters; any enhancement targets must be defined relative to that reference rather than absolute performance claims.
+- Candidate evaluation may include parameter-grid simulation, training-sample construction, past-only out-of-sample scoring, threshold selection and deterministic ranking. Finish by re-simulating the selected parameters/gates and writing reference/base/enhanced summaries as applicable.
+- Snapshot mutable class parameters and restore them in a finally-safe path. Worker candidates receive explicit parameter/context inputs rather than mutating shared state; parallel and sequential execution must produce identical results.
+- Optional ML helpers follow these contracts:
+    - `build_samples(trades,feats)` selects feature rows at each trade's signal bar and labels positive net-P&L trades 1 and others 0, with strategy-defined NaN filtering.
+    - `purged_walk_forward(...)` uses expanding past-only training with a purge based on the label horizon and returns out-of-sample probabilities, fold reports and AUC when available. Small training folds may be skipped rather than leaking future information.
+    - `gate_search_fast(...)` sweeps the configured probability thresholds using trade-list arithmetic only; it does not re-simulate trades. A final model may be fit on all selected samples, but promotion to live is governed only by FR-6A.
+- Backtest performance work should measure DB load, one-time feature construction, per-candidate simulation, model fitting and output separately. Model fits usually dominate RF searches, while bar-loop cost grows linearly with history. Grid size, fold count, sample/feature count and date range are the main scaling controls; any reported percentages must be identified as measured or estimated rather than presented as universal constants.
 
 ### FR-4 Walk-Forward Test
 
@@ -77,10 +89,20 @@ This PRD owns requirements shared by all strategies. A strategy's design documen
 - The verdict is one aggregate over all completed folds: pooled OOS win rate versus `winRateTarget`, with zero total OOS trades = MISS. The final blank-OOS-date row never supplies OOS metrics or a verdict by itself.
 - Acceptance runs use the section 4 protocol. A daily `endDateIsOOS=0` run is only for updating live parameters/gates and is not acceptance evidence.
 - Each strategy has its own program in `4 Walk Forward Test`, named `S4XXX_walkforward.py`; run `walkforward.py`.
-- Load bars through `VS_0006_dataFunc/VS_6004_GetDataFromMariaDb/VS_6004_GetDataFromMariaDb.py` using symbol, start/end dates and table name.
+- Load bars using symbol, start/end dates and table name through the strategy's MariaDB loader. `VS_0006_dataFunc/VS_6004_GetDataFromMariaDb/VS_6004_GetDataFromMariaDb.py` is the reusable helper when selected, not a mandatory import for every strategy-specific loader.
 - Output root: `C:\Project\ProjectLife\VSCode Algo Workspace DataFile\<strategy folder name>\walkForwardTestResult`, unless overridden by `outputFolder`.
 - Outputs include fold comparison, parameter analysis/values, selected parameters per fold, aggregated OOS performance, and an HTML report showing the parameters to apply to the next OOS day.
 - Live-only execution-session rules, including any scheduled flatten or week-open gate, are not simulated in backtest or walk-forward. The same-engine requirement covers signal/trade logic, not the execution calendar.
+
+#### Walk-forward implementation and optimization invariants
+
+- Load bars from `max(DB minimum, analysisStart - strategy-defined warm-up days)` through `analysisEnd`, then build parameter-independent signals and classify analysis, trading and calibration days from configuration.
+- Cache each evaluation window's warmed rows once and reuse them across the parameter grid. Convert to the engine's preferred containers, zero pre-window entry signals and gate entries to the actual window; caching must never alter trade results or expose future data.
+- Compute each mini-OOS day's IS-best configuration and simulation once and reuse that result across gate candidates. Gate selection uses calibration mini-OOS only and never real OOS data.
+- Optimized rolling helpers, list-based engines and lazy imports are permitted only when their outputs are bit-identical to the reference implementation. Process-local namespace shims must not modify strategy source files, and per-window caches must preserve the original operation order.
+- Restore original class parameters after each run and print a per-phase runtime breakdown where supported. Report DB fetch, preparation, calibration/grid search, gate selection, rolling evaluation and output time separately rather than relying only on total elapsed time.
+- Window metrics include trade count, wins, win rate and net P&L. Equity-based Sharpe uses the strategy risk-free rate (3% when unspecified) under section 4 conventions; maximum system drawdown is the peak-to-trough percentage of the bar-level equity series.
+- Output behavior includes the gate table, aggregate summary, per-OOS-day details, selected next-day parameters and an equity chart. HTML may embed the strategy's SVG equity-chart helper when supported.
 
 ### FR-5 Other Test
 
@@ -97,8 +119,10 @@ This PRD owns requirements shared by all strategies. A strategy's design documen
 
 #### Initialization and data completeness
 
+- Importing a live-trading module is side-effect-free: it must not open an IB or MariaDB connection. The constructor loads environment/configuration, selects normal or test-injected functions and initializes state; external connections begin only in the explicit startup path. Constructor `config=<dict>` and dependency-injection hooks support offline tests.
 - At startup, load `initMonths` months of OHLCV bars from the configured MariaDB `tableName` into an in-memory DataFrame.
-- Show the exact IB symbol/contract full name on screen and in the debug log.
+- Qualify the configured contract before data/order use and show the exact IB contract full name, local symbol, expiry, exchange and currency on screen and in the debug log regardless of `isDebug`.
+- In LIVE mode, ensure the configured execution table exists before subscribing to execution-detail and order-status events; OBSERVE does not perform execution-table setup or execution persistence.
 - If the last DataFrame bar is older than the previous completed minute, fetch the missing tail from IB using the ingestion logic, then update both memory and MariaDB. If the last DB bar is later than the previous minute, ignore it and fetch the latest valid bar from IB.
 - If initial DB loading fails, stop the program.
 - Data-completeness SOP:
@@ -138,9 +162,10 @@ This PRD owns requirements shared by all strategies. A strategy's design documen
 - Use a lock-protected FIFO queue and de-duplicate by strategy/bar/event. Each request carries its event, bar timestamp, all order price/quantity/TIF/slippage arguments, `positionBefore`, intended `positionAfter`, and model identity/fixed parameters when applicable.
 - The main IB event-loop path processes one request at a time after callback return. Safety exits and scheduled flattening have priority over new entries. Call `doTrade0` on the existing IB connection before draining corresponding signal-log records; cancellation, quote and position waits are valid only in this main-loop context.
 - A defensive callback-context guard must reject accidental direct order submission before any order is placed, preventing nested event-loop failures during reversals or bracket cancellation.
-- On `doTrade0Result <= 0`, an exception, missing order IDs or otherwise uncertain submission, never assign the intended position. Preserve last-known state, block new entries, reconcile actual IB positions/open orders/executions and log an operational mismatch.
+- On `doTrade0Result <= 0`, an exception, missing order IDs or otherwise uncertain submission, never assign the intended position. Preserve last-known state, block new entries, reconcile actual IB positions/open orders/executions and log `ORDER_SUBMISSION_MISMATCH` followed by `ORDER_RECONCILIATION_REQUIRED` until actual IB state resolves the request and produces `ORDER_RECONCILED`. A broker-confirmed failed entry remains flat with its prior open-trade state rather than creating a ghost position.
 - Never automatically retry a rejected or uncertain order because a partial submission may already exist.
-- Preserve strategy-defined one-call/two-leg reversal semantics and bracket prices. Only actual IB executions prove an exit filled; cancellation without a subsequent exit fill remains explicitly unresolved rather than presumed flat or reversed.
+- Preserve strategy-defined one-call/two-leg reversal semantics and bracket prices. A successful exit/reversal submission alone does not prove the old exit filled: preserve the prior position/open trade and log `ORDER_AWAITING_EXIT_FILL` until actual executions and IB positions/open orders support the intended state. Cancellation without a subsequent exit fill remains explicitly unresolved rather than presumed flat or reversed.
+- When actual broker reconciliation confirms a flat position with no pending entry parent, clear any adopted engine trade so a later n-bar or stale request cannot reverse the already-closed position.
 - Preserve gate, session, pending-order, reconnect-repair and no-backdated-order controls. OBSERVE never calls `doTrade0`. Discard or ghost-adopt stale/backfilled historical requests without order dispatch; valid current-bar requests retain their original argument snapshot.
 
 #### Connection and stream recovery
@@ -159,7 +184,7 @@ This PRD owns requirements shared by all strategies. A strategy's design documen
     8. After successful repair, re-subscribe and evaluate only the current just-opened bar. Never dispatch historical signals introduced by backfill. Preserve startup time, open-position/exit state, execution/order reconciliation and persistent model decisions.
 - After attempt 14 fails, stop immediately with no attempt 15 or final wait. Broker-side brackets remain active at IB, but program-managed timed exits and scheduled flattening are unavailable while disconnected or stopped.
 - If a position is open at terminal failure, retain a manual-flatten warning in the terminal log. Operator SOP: flatten manually in TWS/Gateway before restart.
-- At startup, an existing position or pending order for the strategy's symbol must be logged and stop the program; therefore manual flattening/cleanup is required before restarting after terminal failure.
+- Go-live startup safety requires an existing position or pending order for the strategy's symbol to be logged and stop the program; manual flattening/cleanup is therefore required before restarting after terminal failure. This is an operator safety gate, not evidence that S4003 currently enforces it automatically: the present S4003 startup path loads history/connects and has no dedicated existing-exposure stop check, so the operator must verify a flat account with no pending orders before every restart.
 
 #### Orders and persistence
 
@@ -187,6 +212,7 @@ This PRD owns requirements shared by all strategies. A strategy's design documen
 #### Logging
 
 - Every signal/debug log timestamp uses `America/New_York`, never host-local time. Convert IB execution timestamps with the correct daylight-saving offset and format `YYYY-MM-DD HH:MM:SS±HH:MM`. This does not change FR-1 ET-naive bar/DB timestamps.
+- Before connecting, assign the configured `ibTimezone` to `IB.TimezoneTWS` so ib_insync decodes timezone-less execution times using the TWS/Gateway login timezone rather than the computer's local timezone. Changing it requires restart. Convert execution timestamps to New York for signal CSV, but keep `executionTimeUtc` as naive UTC in MariaDB.
 - Debug log (`outputFolder/trade_debug.log` unless the strategy design specifies a variant-specific name):
     - The signal log contains only `PLACE_ORDER`, `FILL_ORDER` and `CANCELLED_ORDER` CSV records. All operational events go to debug: startup/shutdown, contract identity, history/backfill, stream/retry/outage, config loads/reloads, blocked signals, cancellations, DB flush/persistence, rejections and other warnings/errors.
     - Always-on operational records include New York timestamp, program, event/action and details/result/error. Every actual `doTrade0` attempt logs bar timestamp, positions before/after, every argument, result/error and all discovered order IDs. Non-stream IB errors include request ID, error code/message and supplied contract even when `isDebug=false`.
@@ -245,6 +271,8 @@ This PRD owns requirements shared by all strategies. A strategy's design documen
 
 Each strategy folder has its own `config.yaml`. Config is the source of truth; this section is the shared key index. Any new shared key introduced by FR-6/FR-6A or a strategy design must be added to that strategy config and documented in the same change.
 
+- Load database credentials from `VS_0002_config/.env` with `python-dotenv` and `override=False`: existing process environment variables take precedence. `VS_0002_config/.env.example` documents `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD` and `DB_NAME`; never hardcode credentials in YAML or source.
+
 - Common strategy fields: `symbolName`, `tickerType`, `futureExchange`, `timeFrame`, `tableName`, start/end dates, `positionSize`, `initCapital`, commission settings, point/tick values and output folders.
 - Backtest fields: `symbolName`, `tableName`, `startDate`/`endDate` (empty = DB min/max), `initCapital`, `positionSize`, `outputFolder`, `commissionPerTrade`, `commissionType`, plus strategy-defined search/model keys.
 - Walk-forward fields (section `WalkForward Test`):
@@ -261,10 +289,11 @@ Each strategy folder has its own `config.yaml`. Config is the source of truth; t
 - Monte Carlo fields: number of simulations and random seed.
 - Live fields (section `Live Trade`):
     - `symbolName`, `tickerType` (FU future / ST stock), `futureExchange`, `timeFrame`, `tableName`, `executionTableName`.
-    - `initMonths`, `lookbackBars`, `tradeHost`, `tradePort`, `clientId`, `positionSize`, `initCapital`, `tickSize`, `pointValue`.
+    - `initMonths`, `lookbackBars`, `tradeHost`, `tradePort`, `clientId`, `ibTimezone`, `positionSize`, `initCapital`, `tickSize`, `pointValue`.
     - Standard IB paper/live ports are 4002/7497 and 4001/7496 respectively.
     - `dbFlushEveryMin`, `dbFlushLookbackMin`.
-    - `isConFuture`, `futureExpireDate`, `symbolType` (1 future / 2 stock), `isMktOrder` and strategy order-slippage caps.
+    - `isConFuture`, `futureExpireDate`, `symbolType` (1 future / 2 stock), `isMktOrder` and strategy order-slippage caps. `isMktOrder` selects market versus limit behavior in both the live engine and `doTrade0`, and sets the strategy entry-price mode to `market` or `limit`.
+    - `tickSize` drives `ibControllerTickSize = int(round(tickSize * 10000))`; when absent, `ibControllerTickSize` supplies the fallback used by `doTrade0`, which converts it back by dividing by 10000.
     - `isIntraDay`: reserved, always true; it never overrides FR-6 per-leg TIF.
     - `orderTimeoutSec`: entry-parent GTD lifetime, forwarded to `doTrade0` and converted to fresh UTC expiry.
     - Strategy-defined session open/close keys, fixed-forward parameters and reload whitelist.
@@ -275,6 +304,23 @@ Each strategy folder has its own `config.yaml`. Config is the source of truth; t
     - `acceptedDataGaps`: optional startup-fixed inclusive ET-naive `{start, end}` exchange-halt intervals; never a bypass for missing data.
     - `liveTrade`: false or missing = OBSERVE (no `doTrade0` calls); true = LIVE only after all required acceptance and model validation.
 - Always log pending-order suppressions, rejected orders, startup/shutdown and retry failures.
+
+### FR-8 Shared Runtime and Helper Contracts
+
+#### Runtime integration
+
+- The normal live main loop keeps the ib_insync event loop alive with `IB.sleep(1)`, then dispatches queued orders, reconciles broker position/orders/executions when required, drains signal logs and performs periodic bar persistence. Ctrl+C invokes the best-effort stop/disconnect path and writes an operational shutdown record.
+- `yaml.safe_load(...)` reads YAML configuration into dictionaries. `dotenv.load_dotenv(...)` supplies DB environment values under the FR-7 precedence rule.
+- ib_insync integration uses `IB.connect/disconnect/sleep/trades` for connection, event-loop and order snapshots; `IB.reqHistoricalData(...)` for seeded and continuing bars; `IB.qualifyContracts(...)` before data/order use; and `ContFuture`, `Future` or `Stock` as configured. `IB.execDetailsEvent` delivers executions and `bars.updateEvent` delivers bar changes.
+- pandas and numpy provide DataFrame/Series handling, `DatetimeIndex`, time arithmetic, numeric conversion, NaN checks and signal-array processing. They do not replace strategy or order logic.
+
+#### Project helper contracts
+
+- `load_1Min_data_from_db(ticker='ES', start_date=None, end_date=None)` in `VS_0006_dataFunc/VS_6004_GetDataFromMariaDb/VS_6004_GetDataFromMariaDb.py` connects using DB environment values, selects ascending `datetime1` and OHLCV rows for the ticker and optional range, and returns a float OHLCV DataFrame indexed by `datetime1`.
+- `ibMarketData.getAllTypesTicketDataWithTimeFromIB(conn1, symbolName, startDate, startTime, endDate, endTime, period1, tickerType, isConFuture=True, futureExpireDate=None, futureExchange=None)` fetches bounded historical intraday chunks, handles stock/future and front-month contracts, normalizes timestamps to naive US/Eastern, filters to the requested interval, and returns `symbolName,date,time,OHLC,volume` rows. Live backfill uses the existing IB connection with `period1=1`.
+- `mariaDb.saveDfToTicker5Min(df, tableName='ticker5Min', isOverride=True)` writes to the `tableName` argument despite its historical name. It combines date+time into `datetime1`, cleans numeric fields and inserts/updates by `(ticker,datetime1)`, returning the processed-row count. Live backfill/flush uses `tableName=self.table_name` and `isOverride=True` for idempotent upsert.
+- `mariaDb.ensureTradeExecutionTable(tableName='tradeExecution')` creates the execution table if absent, including the unique `execId` key used for idempotence. `mariaDb.saveTradeExecution(execution, tableName='tradeExecution')` validates required fields and inserts one execution with `INSERT IGNORE`, returning `cursor.rowcount` so an existing `execId` is not duplicated.
+- `doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price, stop_loss_price, profit_take_price, num_contracts, ib_controller_tick_size, is_intra_day, is_mkt_order, max_num_tick_size4_buy_short_slippage, max_num_tick_size4_stp_lmt_order_slippage, symbol_type, *, port=4002, host='127.0.0.1', client_id=1, ...)` ensures connectivity, qualifies the contract if needed, reads position/market data, validates flags/prices, applies configured slippage and tick rounding, and submits applicable exits, entry brackets and reversals with MarketOrder or LimitOrder entries and optional stop/profit children. Return 1 when an order action was placed, otherwise 0. Passing the existing streaming `self.ib` as `auto_trade` reuses that connection; callback-context calls fail before connection or order submission.
 
 ## 4. Acceptance Criteria
 
