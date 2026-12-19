@@ -1,0 +1,19 @@
+1. generate VS 4007 live program and mark down file
+2. requirement below
+- update mark down file VS_4007_design.md and add task to TASKS\VS_4007_task.md, create live trade program VS_4007_20261210_ES\6 liveTrade\S4007_liveRF.py
+- Also update other md file for adding program S4007_liveRF.py
+- core logic live trade program base on S4003_strategy.py, add on random forest enhancement, similar to back test logic
+- Base requirement follow PRD.md section "FR-6 Live Trading" and "FR-6A RF-Enhanced Live Trading (optional)", this is not optional and is a must requirement except place order loadStrategyConfig
+    - For place order, do not place order to IB, instead, place order to Futu, refer to futu_design.md and VS_0008_liveTrade\futu\futuAutotrade.py for reference
+    - please check how to do paper trade and live trade. If futu use same login and password but need to use parameter to pass to futu function to identify paper account or live account to trade, add a parameter to VS_4007_20261210_ES\config.yaml, "Live Trade" section, liveTrade parameter. if liveTrade=true, live account, liveTrade=false, paper account
+- Configuration base on PRD.md, section FR-7 Configuration, "Live fields (section Live Trade):"
+- Match PRD.md section "4. Acceptance Criteria", "Live trade" and "RF-enhanced live"
+- Can refer to strategy 4003, file VS_4003_design.md below section as sample for reference
+    - "FR-4003-1 Strategy Identity and File Layout"
+    - "FR-4003-5 Configuration Specializations"
+    - "FR-4003-6 Live Trading"
+    - "FR-4003-6A RF-Enhanced Live Trading (implemented T8.2/T8.3; acceptance pending)"
+    - "S4003 Live Implementation Reference" 
+    - "FR-4003-5 Configuration Specializations"
+
+Please update mark down file first and do not generate py program

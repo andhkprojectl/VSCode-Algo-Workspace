@@ -1,0 +1,9 @@
+Update VS_0001_docs/PRD.md:
+- PRD.md is generic description of strategies, now on-going strategies is 4003 and 4007
+- Do not specific source from IB, change to data source from MariaDB. Existing description about data source from IB move to VS_4003_design.md and VS_4007_design.md
+- live trade
+    - live trade of strategy of 4003 and 4007 may not place order to IB or get data from IB or live trade logic may not only from IB
+    - Now strategy 4003 and 4007 get data from IB but strategy 4003 place order to IB and 4007 place order to Futu
+    - Do not specific which broker or company name or broker dedicated function logic in PRD.md file, only generic description
+    - after update, those broker or company name or broker dedicated function logic move to VS_4003_design.md and VS_4007_design.md
+- exclude section "FR-1 Data Ingestion (non-live)" as already done, include other section 

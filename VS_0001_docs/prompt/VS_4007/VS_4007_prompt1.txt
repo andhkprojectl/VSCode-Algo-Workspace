@@ -31,7 +31,11 @@
 		- define atr15 as ATR close price last 15 periods exclude current bar. 
 			- for buy, stop price is buy price - 1.5 or 2 * atr15
 			- for short, stop price is short price + 1.5 or 2 * atr15
-	- Initial Capital:USD40000
+	- profit take logic
+        - option, can try different combination of profit taking, e.g below 2 criteria or do not set profit take logic 
+			- for buy, profit take price is buy price + 1.5 or 2 or other value < 4 * atr15
+			- for short, profit take price is short price - 1.5 or 2 or other value < 4 * atr15        
+    - Initial Capital:USD40000
 	- commission dollars set in configration file
 	- perform random forest or logistic regression to enhance above trading logic sharpe ratio, assume constant annual net profit % is 3%
 	- trading rule

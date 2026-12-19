@@ -1,31 +1,38 @@
 # =============================================================================
-# config.yaml (workspace root) - global strategy configuration (TASKS.md T0.2)
+# config.yaml (VS_6003_GetMarketDataToDb) - IB market-data ingestion config
+# Dispatched via: python ingest.py --source 6003 [--check]
 # Credentials are NOT stored here - they live in VS_0002_config/.env
 # (DB_HOST / DB_PORT / DB_USER / DB_PASSWORD / DB_NAME, see .env.example).
 # =============================================================================
 
-# --- T6.1: data ingestion from IB -> MariaDB ---
+# --- Data ingestion from IB -> MariaDB (VS_0001_docs/VS_6003_design.md) ---
 # Consumed by VS_0006_dataFunc/VS_6003_GetMarketDataToDb/1min/ingest.py.
 # Parameters follow ibMarketData.getAllTypesTicketDataWithTimeFromIB(...)
-# plus the output table (PRD.md FR-1).
+# plus program_name and the output table.
 Ingest:
+  program_name: 1min/ingest.py
+###### port ######
   port: 4002                  # IB Gateway paper; 7497 = TWS paper, 4001/7496 = live
   # port: 7497                  # IB Gateway paper; 7497 = TWS paper, 4001/7496 = live
-  # symbolName: ES              # S&P e-mini future continuous contract
-  # startDate: "20261130"       # YYYYMMDD
-  # startTime: "0000"           # HHMM
-  # endDate: "20261231"         # YYYYMMDD
-  # endTime: "2359"             # HHMM
-  symbolName: NQ              # S&P e-mini future continuous contract  
-  startDate: "20260101"       # YYYYMMDD
+  ###### ES ######
+  symbolName: ES              # S&P e-mini future continuous contract
+  startDate: "20261210"       # YYYYMMDD
   startTime: "0000"           # HHMM
-  endDate: "20261130"         # YYYYMMDD
-  endTime: "2359"             # HHMM  
+  endDate: "20261231"         # YYYYMMDD
+  endTime: "2359"             # HHMM
+  ###### End ES ######
+  ###### NQ ######
+  # symbolName: NQ              # Nasdaq-100 e-mini future continuous contract
+  # startDate: "20251231"       # YYYYMMDD
+  # startTime: "0000"           # HHMM
+  # endDate: "20260802"         # YYYYMMDD
+  # endTime: "2359"             # HHMM
+  ###### End NQ ######
   period1: 1                  # bar size in minutes (1 -> 1-min bars)
   tickerType: FU              # ST = stock, FU = future
   isConFuture: true           # true = continuous future; false = specific contract
-  futureExpireDate: null      # e.g. "202609"; only used when isConFuture = false
+  futureExpireDate: null      # e.g. "202703"; only used when isConFuture = false
   futureExchange: CME         # NQ/ES/RTY = CME; YM = CBOT
   tableName: ticker1Min       # MariaDB IBTradingDb output table
   isOverride: true            # true = update existing (ticker, datetime1) rows; false = skip
-  liveTrade : strategy S4003  
+  liveTrade: strategy S4003

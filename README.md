@@ -1,8 +1,10 @@
 # VSCode Algo Workspace
 
-Automated trading system: multiple strategies, each trading its own symbols,
-timeframe and broker. Market data comes from Interactive Brokers (IB) via
-TWS/Gateway; data is stored in MariaDB.
+Automated trading and research system: multiple strategies, each trading or
+analyzing its own symbols/datasets, timeframe and broker. Data ingestion supports
+multiple sources (Interactive Brokers API, external providers/CSV files such as
+HKJC Mark Six, etc.) and stores data in MariaDB; live streaming market data for
+intraday strategies comes from Interactive Brokers (IB) via TWS/Gateway.
 
 ## Setup
 
@@ -22,13 +24,24 @@ All commands below run from the workspace root, e.g.
 
 ### 1. Data ingestion
 
-Fetches 1-min bars from IB and saves them to MariaDB. Parameters from the
-`Ingest` section of the root `config.yaml` (symbol, date/time range, bar size,
-contract type, output table).
+Multi-source ingestion wrapper dispatching by source folder number under
+`VS_0006_dataFunc/VS_<number>_<desc>/`. Each ingestion subfolder owns its own
+`config.yaml` with `Ingest.program_name` pointing to the Python script to run
+plus source-specific parameters (extra CLI flags are forwarded):
 
 ```
-python ingest.py
+python ingest.py --source 6003
+python ingest.py --source 6003 --check
+python ingest.py --source 6007
 ```
+
+- `--source 6003` (`VS_0006_dataFunc/VS_6003_GetMarketDataToDb`, design in
+  `VS_0001_docs/VS_6003_design.md`): runs `1min/ingest.py` to fetch bars from IB
+  and upsert MariaDB (`ticker1Min` / `ticker5Min`); `--check` runs the DB-only
+  1-minute hole checker (`exit 1` if holes remain).
+- `--source 6007` (`VS_0006_dataFunc/VS_6007_GetMarkSixDataToDb`): runs
+  `F6007_loadMarkSixCsvToDb.py` to upsert HKJC Mark Six CSV draws into MariaDB
+  `HKMarkSix`.
 
 ### 2. Backtesting
 
@@ -111,11 +124,14 @@ RF outputs in the strategy's `liveTrade` output folder are
 `S4003_liveRF_decisions.log`, `S4003_liveRF_signals.log`,
 `S4003_liveRF_debug.log`, and `S4003_liveRF_doTrade0_debug.log`.
 
-SAFETY: `Live Trade.liveTrade: false` = OBSERVE mode — signals are computed and
+SAFETY (`S4003`): `Live Trade.liveTrade: false` = OBSERVE mode — signals are computed and
 logged but NO orders are placed. RF startup validation must succeed before any
 order dispatch. Enable orders only after base and RF-specific acceptance checks,
 including OOS/look-ahead/risk review and paper validation, and use paper ports
 before live ones.
+
+**S4007 RF live variant (`6 liveTrade/S4007_liveRF.py` — implemented T8.3–T8.6; IB `OBSERVE` & Futu `SIMULATE` paper verified T9.2–T9.3; `REAL` T9.4 `NO-GO`):**
+run `python liveTrade.py --strategy S4007` (explicitly dispatches to `6 liveTrade/S4007_liveRF.py` with no fallback). S4007 streams 1-minute ES bars from MariaDB + IB, applies a mandatory startup-validated Random Forest gate (`Live Trade.rfModelPath`), and places orders exclusively through Futu OpenD (`VS_0008_liveTrade/futu/futuAutotrade.py`), where `Live Trade.liveTrade: false` selects the Futu `SIMULATE` paper account and `Live Trade.liveTrade: true` selects the Futu `REAL` live account (`observeOnly: true` provides zero-order dry-run mode).
 
 ## Futu OpenD order adapter
 
@@ -180,8 +196,7 @@ or guaranteed winnings. The S4006 suites contain 27 passing offline tests under 
 mode's subfolder (`3 BackTest`, `4 Walk Forward Test`, `5 OtherTest`,
 `6 liveTrade`). Live S4003 is the implemented T8.3 exception: the wrapper explicitly
 selects `S4003_liveRF.py`, with no base fallback if that file is missing.
-Currently available: `S4003` (ES 1-min intraday). Its RF live variant and wrapper
-dispatch are implemented and offline-tested; go-live acceptance remains pending.
+Currently available: `S4003` (ES 1-min intraday; RF live variant and wrapper dispatch are implemented and offline-tested; go-live acceptance remains pending) and `S4007` (ES 1-min Kalman-RSI; `backtest.py`, `walkforward.py`, `lookAhead.py`, `monteCarlo.py`, and `liveTrade.py` with `--strategy S4007` are implemented and verified with 59 offline tests, 4/4 PRD §4 `PASS` base verdicts, and `OBSERVE` + Futu `SIMULATE` paper validation; `REAL` `liveTrade: true` remains `NO-GO`).
 
 ## Tests
 

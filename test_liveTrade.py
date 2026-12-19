@@ -33,6 +33,24 @@ def test_s4003_missing_rf_errors_without_base_fallback(tmp_path, monkeypatch):
         liveTrade.findStrategyProgram("S4003")
 
 
+def test_s4007_explicitly_selects_live_rf(tmp_path, monkeypatch):
+    monkeypatch.setattr(liveTrade, "STRATEGY_ROOT", tmp_path)
+    mode_dir = strategy_dir(tmp_path, "S4007")
+    rf = mode_dir / "S4007_liveRF.py"
+    rf.write_text("# s4007 rf\n")
+
+    assert liveTrade.findStrategyProgram("s4007") == rf
+
+
+def test_s4007_missing_rf_errors_without_base_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr(liveTrade, "STRATEGY_ROOT", tmp_path)
+    mode_dir = strategy_dir(tmp_path, "S4007")
+    (mode_dir / "S4007_live.py").write_text("# base\n")
+
+    with pytest.raises(FileNotFoundError, match="will not be used as a fallback"):
+        liveTrade.findStrategyProgram("S4007")
+
+
 def test_other_strategy_resolution_is_unchanged(tmp_path, monkeypatch):
     monkeypatch.setattr(liveTrade, "STRATEGY_ROOT", tmp_path)
     mode_dir = strategy_dir(tmp_path, "S4004")

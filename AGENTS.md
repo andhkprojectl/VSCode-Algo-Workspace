@@ -1,8 +1,8 @@
 # AGENTS.md — Project Context for AI Assistant
 
 ## Project Overview
-Automated trading system for Multiple strategies, each strategy trades its own symbols, timeframe, broker.
-Market data comes from Interactive Brokers (IB) via the TWS/Gateway API
+Automated trading and research system for Multiple strategies, each strategy trades or analyzes its own symbols/datasets, timeframe, broker.
+Data ingestion supports multiple sources via `python ingest.py --source <number>` (brokers such as Interactive Brokers, external providers such as HKJC, APIs, and CSV files); live streaming market data for intraday strategies comes from Interactive Brokers (IB) via the TWS/Gateway API.
 The system supports 5 modes: data ingestion, backtesting, walk forward test, other test, and live trading.
 Some files already exists in the workspace. Keep files unchanged if file name not specific in project structure
 
@@ -11,7 +11,7 @@ Some files already exists in the workspace. Keep files unchanged if file name no
 - IB connectivity: Either via IB gateway or IB TWS
 - Data storage: MariaDB. Already exists MariaDB. Schema, user and table structure refer to `VS_0007_dbAndFile\mariaDB`
 - Data processing: pandas, numpy
-- Config: Global configuration file  and local strategy configuration file. File `config.yaml` (never hardcode credentials)
+- Config: Global configuration (`VS_0002_config/config.yaml`), per-source ingestion `config.yaml` (`VS_0006_dataFunc/VS_<number>_<desc>/config.yaml`), and local strategy `config.yaml` (never hardcode credentials)
 - Tests: pytest
 
 ## Project Structure
@@ -19,20 +19,23 @@ Some files already exists in the workspace. Keep files unchanged if file name no
 VSCode Algo Workspace/
 ├── AGENTS.md
 ├── .gitignore                        # excludes .env, __pycache__, .venv
-├── config.yaml                       # global strategy configuration, section Ingest (TASKS.md T0.2)
-├── ingest.py                           
+├── ingest.py                         # multi-source CLI wrapper: python ingest.py --source <number> -> reads VS_0006_dataFunc/VS_<number>_<desc>/config.yaml (Ingest.program_name); auto-selects workspace .venv Python
+├── test_ingest.py                    # offline unit & workspace-resolution tests for multi-source ingest.py (6003 & 6007)
 ├── backtest.py                         
 ├── walkforward.py                      
 ├── lookAhead.py                        
 ├── monteCarlo.py                       
-├── liveTrade.py                        # CLI wrapper (implemented T8.3): auto-selects workspace .venv Python; explicitly maps S4003 to S4003_liveRF.py with an actionable missing-RF-file error and no base fallback; base S4003_live.py remains directly runnable
-├── test_liveTrade.py                   # 6 wrapper tests: project-venv relaunch/no-loop, S4003 RF selection, missing-RF no-fallback error, unrelated strategy regression, main argv/subprocess forwarding
+├── liveTrade.py                        # CLI wrapper (implemented T8.3/S4007 T8.6): auto-selects workspace .venv Python; explicitly maps S4003 -> S4003_liveRF.py and S4007 -> S4007_liveRF.py with actionable missing-RF-file errors and no base fallback
+├── test_liveTrade.py                   # 8 wrapper tests: project-venv relaunch/no-loop, S4003 & S4007 RF selection, missing-RF no-fallback errors, unrelated strategy regression, main argv/subprocess forwarding
 ├── VS_0001_docs
 │   ├── PRD.md
 │   ├── ARCHITECTURE.md
-│   └── TASKS.md
+│   ├── TASKS.md
+│   ├── VS_6003_design.md   # Source 6003 (VS_6003_GetMarketDataToDb) IB -> MariaDB ingestion & --check hole-checker design
+│   ├── VS_4007_design.md   # S4007 design (Phases 0-8 & T9.1-T9.3 complete; 4/4 base PASS, IB OBSERVE & Futu SIMULATE paper PASS; REAL T9.4 NO-GO)
 │   ├── TASKS
-│   │   └── VS_4003.md      # fucntion spec of strategy in VS_4003_20260827_ES 
+│   │   ├── VS_4003.md      # fucntion spec of strategy in VS_4003_20260827_ES 
+│   │   └── VS_4007_task.md # S4007 task breakdown (Phases 0-8 & T9.1-T9.3 complete; REAL T9.4 NO-GO)
 ├── VS_0002_config
 │   ├── .env                          # IB / MariaDB credentials (never commit)
 │   ├── .env.example                  # template of the .env keys
@@ -54,12 +57,15 @@ VSCode Algo Workspace/
 │   │       ├── S6002_1_GenStatisticsRelationCsvFile.py      # generate statistics-relation csv for alpha research
 │   │       └── test_S6002_1_GenStatisticsRelationCsvFile.py
 │   ├── VS_6003_GetMarketDataToDb
+│   │   ├── config.yaml                         # source 6003 config: Ingest.program_name=1min/ingest.py + IB/MariaDB params
 │   │   ├── 1min
-│   │   │   ├── ingest.py                           # ingest mode: params from root config.yaml section Ingest (TASKS.md T6.1); --check = FR-6 data-completeness hole check
-│   │   │   └── DB_NQ_20250101_20260702_1Min.py     # 1-min NQ data from IB -> MariaDB ticker1Min
+│   │   │   ├── ingest.py                       # source 6003 program: params from VS_6003_GetMarketDataToDb/config.yaml; --check = DB-only hole check
+│   │   │   ├── hole_check.py                   # pure CME 1-min hole-detection logic
+│   │   │   ├── test_ingest_holes.py            # offline hole_check unit tests
+│   │   │   └── DB_NQ_20250101_20260702_1Min.py # 1-min NQ data from IB -> MariaDB ticker1Min
 │   │   └── 5min
-│   │       ├── DB_NQ_20250101_20260702_5Min.py     # 5-min NQ data from IB -> MariaDB ticker5Min
-│   │       └── DB_NVDA_20250101_20260430_5Min.py   # 5-min NVDA data from IB -> MariaDB ticker5Min
+│   │       ├── DB_NQ_20250101_20260702_5Min.py   # 5-min NQ data from IB -> MariaDB ticker5Min
+│   │       └── DB_NVDA_20250101_20260430_5Min.py # 5-min NVDA data from IB -> MariaDB ticker5Min
 │   ├── VS_6004_GetDataFromMariaDb
 │   │   └── VS_6004_GetDataFromMariaDb.py   # load_1Min_data_from_db: read 1-min bars from MariaDB
 │   ├── VS_6005_GetLiveTradeData
@@ -68,11 +74,15 @@ VSCode Algo Workspace/
 │   │   ├── VS_6005_2_1min_glm.md         # requirement doc for VS_6005_1
 │   │   └── test
 │   │       └── test_VS_6005_1.py
-│   └── VS_6006_FeatureEngineering
-│       ├── F6006_FeatureScoreRanker_1_glm.py   # feature score ranker for strategies in VS_4000_strategy
-│       ├── F6006_GeneralFeature_1_kimi.py      # feature engineering (kimi variant)
-│       ├── F6006_GeneralFeature_2_glm.py       # feature engineering (glm variant)
-│       └── F6006_GeneralFeature_2_glm.md       # requirement doc for F6006_GeneralFeature_2_glm.py
+│   ├── VS_6006_FeatureEngineering
+│   │   ├── F6006_FeatureScoreRanker_1_glm.py   # feature score ranker for strategies in VS_4000_strategy
+│   │   ├── F6006_GeneralFeature_1_kimi.py      # feature engineering (kimi variant)
+│   │   ├── F6006_GeneralFeature_2_glm.py       # feature engineering (glm variant)
+│   │   └── F6006_GeneralFeature_2_glm.md       # requirement doc for F6006_GeneralFeature_2_glm.py
+│   └── VS_6007_GetMarkSixDataToDb
+│       ├── config.yaml                         # source 6007 config: Ingest.program_name=F6007_loadMarkSixCsvToDb.py + CSV/table params
+│       ├── F6007_loadMarkSixCsvToDb.py         # load HKJC Mark Six CSV draws into MariaDB IBTradingDb.HKMarkSix
+│       └── F6007_prompt_1.txt
 ├── VS_0007_dbAndFile
 │   ├── mariaDB
 │   │   ├── mariaDb.md              # doc for mariaDb.py
@@ -160,6 +170,27 @@ VSCode Algo Workspace/
 │       ├── 6 liveTrade                     # (empty - reserved)
 │       ├── config.yaml                     # local strategy configuration
 │       └── readMe.txt
+│   ├── VS_4007_20261210_ES           # IMPLEMENTED Phases 0-8 & T9.1-T9.3 (59 offline tests; 12m Backtest/WF/LookAhead/MonteCarlo 4/4 PASS; IB OBSERVE & Futu SIMULATE paper PASS; REAL T9.4 NO-GO)
+│   │   ├── 1 Prelimary Test          # S4007_research_log.md + temp/testing files only
+│   │   ├── 2 Strategy
+│   │   │   ├── S4007_strategy.py     # strategyS4007 + IndicatorCache + validateConfig + simulate_stop_profit flag (T1.1-T1.5, T8.2)
+│   │   │   └── test_S4007_strategy.py # 24 offline unit tests
+│   │   ├── 3 BackTest
+│   │   │   ├── S4007_backtest.py     # reference_base + Phase A/B grid + RF/LR purged WF gate + dedicated S4007_rf_model.pkl (T2.1-T2.3, T8.2)
+│   │   │   └── test_S4007_backtest.py # 5 offline unit tests
+│   │   ├── 4 Walk Forward Test
+│   │   │   ├── S4007_walkforward.py  # rolling 60d IIS / 1d OOS + gate (implemented T2.4-T2.5)
+│   │   │   └── test_S4007_walkforward.py # 4 offline unit tests
+│   │   ├── 5 OtherTest
+│   │   │   ├── S4007_lookAhead.py    # 4-check look-ahead verifier (implemented T3.1)
+│   │   │   ├── S4007_monteCarlo.py   # 5000-run bootstrap & shuffle Monte Carlo (implemented T3.2)
+│   │   │   └── test_S4007_otherTest.py # 3 offline tests (CLEAN, shift(-1) LEAK, MC)
+│   │   ├── 6 liveTrade
+│   │   │   ├── S4007_liveRF.py       # IMPLEMENTED T8.3-T8.5 & T9.1-T9.3 verified (REAL T9.4 NO-GO): IB 1-min stream + mandatory S4007_v2 RF gate + Futu OpenD doTrade0 (liveTrade=false SIMULATE paper, liveTrade=true REAL live, observeOnly dry-run)
+│   │   │   └── test_S4007_liveRF.py  # 20 offline tests (fake IB + fake Futu; bundle/SIMULATE/REAL/OBSERVE/veto/NBAR/RSI_TRAIL/reversals/Friday/17-col/14-attempt/gaps)
+│   │   ├── test_S4007_wrappers.py    # 3 root-wrapper resolution & CLI forwarding tests (T4.1/T8.6)
+│   │   ├── readme.txt
+│   │   └── config.yaml               # Strategy/Backtest/WalkForward/LookAhead/MonteCarlo/Live Trade sections (T8.1)
 │   └── VS_4006_20261128_MarkSix1     # Mark Six research prediction; no IB/order flow or root live wrapper
 │       ├── 1 Prelimary Test          # S4006 source prompts
 │       ├── 2 Strategy
@@ -192,7 +223,7 @@ VSCode Algo Workspace/
 
 ## Commands
 (under workspace root)
-- Ingest data: `ingest.py`, , see TASKS.md Phase T7.1
+- Ingest data (multi-source): `python ingest.py --source <number>` (resolves `VS_0006_dataFunc/VS_<number>_<desc>/config.yaml` -> `Ingest.program_name`, e.g. `python ingest.py --source 6003` for IB -> MariaDB bars, `python ingest.py --source 6003 --check` for DB-only 1-min hole check, `python ingest.py --source 6007` for HKJC Mark Six CSV -> MariaDB; see TASKS.md Phase T7.1 and `VS_0001_docs/VS_6003_design.md`)
 - Backtest: `backtest.py`, see TASKS.md Phase T7.2
 - Walk-forward: `walkforward.py`, see TASKS.md Phase T7.3
 - Other Test (Look Ahead): `lookAhead.py`, see TASKS.md Phase T7.4
@@ -201,6 +232,7 @@ VSCode Algo Workspace/
 - live trade RF direct (implemented T8.2): `python "VS_4000_strategy/VS_4003_20260827_ES/6 liveTrade/S4003_liveRF.py"`; requires the same validated operator-promoted model
 - base live trade (existing pure-AFL direct command only): `python "VS_4000_strategy/VS_4003_20260827_ES/6 liveTrade/S4003_live.py"`; the S4003 wrapper no longer selects base after T8.3
 - S4006 Mark Six research prediction (direct only, no IB/orders): `python "VS_4000_strategy/VS_4006_20261128_MarkSix1/6 liveTrade/S4006_live.py" --draw_id 2026125N --output_num 8 -n 10`; append `--evaluate` with `--output_num 6 -n 1` for the causal walk-forward report. Current research verdict: NO_PREDICTIVE_EDGE
+- S4007 (Phases 0-8 & T9.1-T9.3 complete, 59 offline tests, 12m Backtest/WF/LookAhead/MonteCarlo 4/4 PRD §4 PASS, IB OBSERVE & Futu SIMULATE paper PASS; REAL T9.4 NO-GO): `python backtest.py --strategy S4007`, `python walkforward.py --strategy S4007`, `python lookAhead.py --strategy S4007`, `python monteCarlo.py --strategy S4007`, `python liveTrade.py --strategy S4007` (explicitly selects `6 liveTrade/S4007_liveRF.py`; `Live Trade.liveTrade: false` = Futu `SIMULATE` paper, `true` = Futu `REAL` live).
 - Futu offline adapter tests: `python -m pytest VS_0008_liveTrade/futu/test_futuAutotrade.py -q`; 39 fake-context tests, no OpenD/orders.
 - Futu SIMULATE-only manual paper harness: `python VS_0008_liveTrade/futu/phase5_paper_validation.py --output "C:/Project/ProjectLife/VSCode Algo Workspace DataFile/trade_log/futu_phase5/paper_validation_20261207.json"`; use only during paper trading hours, inspect zero final exposure/working test orders. Open-session acceptance and REAL approval remain pending; no root wrapper selects Futu.
 

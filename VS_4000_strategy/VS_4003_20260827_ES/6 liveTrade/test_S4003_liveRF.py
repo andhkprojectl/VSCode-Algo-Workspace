@@ -521,7 +521,7 @@ def retry_rf_trader(tmp_path, ib, sleeps):
         simulate_fn=empty_simulation, ib_factory=lambda: ib,
         sleep_fn=sleeps.append)
     trader.bars_df = flat_df(n=1, start="2025-08-01 08:59")
-    trader.build_contract = lambda ib: SimpleNamespace(localSymbol="ESZ6")
+    trader.build_contract = lambda ib: SimpleNamespace(localSymbol="ESH7")
     trader.log_contract_identity = lambda: None
     backfill_calls = []
     trader.backfill_gap_from_ib = lambda: backfill_calls.append(1) or 0

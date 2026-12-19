@@ -1,12 +1,16 @@
 # Design — S4003 ES Futures 1-Minute Strategy
 
-This document contains only S4003-specific design. Shared ingestion, framework, execution, recovery, logging, configuration and acceptance requirements are defined in `PRD.md` and are not repeated here.
+This document contains S4003-specific design, including S4003's MariaDB historical bar contract, Interactive Brokers (IB) live market-data stream/backfill/quote contract, and Interactive Brokers `ibAutotrade.doTrade0` order-execution contract. Generic multi-strategy framework, execution, recovery, logging, configuration and acceptance requirements are defined in `PRD.md`.
 
-## FR-4003-1 Strategy Identity and File Layout
+## FR-4003-1 Strategy Identity, Data Sources, Broker, and File Layout
 
 - Strategy ID: `S4003`.
 - Strategy folder: `VS_4000_strategy/VS_4003_20260827_ES`.
 - Instrument: ES futures on CME; `tickerType=FU`, `timeFrame=1min`, `tableName=ticker1Min`.
+- Data sources and execution broker:
+    - **Offline modes (`Backtest`, `Walk-Forward`, `Look-Ahead`, `Monte Carlo`) & live startup history:** MariaDB `IBTradingDb.ticker1Min` (naive `America/New_York` bar-OPEN `datetime1` timestamps populated via `python ingest.py --source 6003` and verified via `python ingest.py --source 6003 --check`; see `VS_0001_docs/VS_6003_design.md`).
+    - **Current live market-data feed & logging-time quote source (`S4003_live.py`, `S4003_liveRF.py`):** Interactive Brokers (IB) TWS / IB Gateway via `ib_insync` (`reqHistoricalData(..., keepUpToDate=True)` for 1-minute streaming, `VS_0006_dataFunc/VS_6000_DataSource/ibMarketData.py` for tail/gap backfill, and `reqMktData()` for logging-time bid/ask snapshots).
+    - **Current order-execution broker (`S4003_live.py`, `S4003_liveRF.py`):** Interactive Brokers (IB) TWS / IB Gateway via `doTrade0` in `VS_0008_liveTrade/ibAutotrade.py` on the same shared `self.ib` connection (kept aligned with `VS_0008_liveTrade/IB/autotrade/ibAutotrade.md`). Both data-feed and execution-adapter dependencies remain constructor-injectable so S4003 is not hardcoded against future data-feed or broker-adapter substitution.
 - Strategy class: `strategyS4003` in `2 Strategy/S4003_strategy.py`.
 - Mode programs:
     - Backtest: `3 BackTest/S4003_backtest.py`.
@@ -167,13 +171,18 @@ The following figures are historical verification records, not current acceptanc
 
 ## FR-4003-5 Configuration Specializations
 
-- ES uses `positionSize=1`, `tickSize=0.25` and `pointValue=50.0` USD per index point.
-- Live initialization uses `initMonths=3` and `tableName=ticker1Min`.
+- ES uses `positionSize=1`, `tickSize=0.25` (which drives `ibControllerTickSize = int(round(tickSize * 10000)) = 2500`, divided back by `10000` inside `ibAutotrade.doTrade0`) and `pointValue=50.0` USD per index point.
+- Live initialization uses `initMonths=3` and MariaDB `tableName=ticker1Min`.
+- Standard IB TWS/Gateway ports (`Live Trade.tradeHost`, `Live Trade.tradePort`, `Live Trade.clientId`): paper ports `4002` (IB Gateway paper) and `7497` (IB TWS paper); live ports `4001` (IB Gateway live) and `7496` (IB TWS live). Before connecting, assign `Live Trade.ibTimezone` to `IB.TimezoneTWS` so `ib_insync` decodes timezone-less TWS/Gateway execution times using the Gateway login timezone rather than host-local time (changing `ibTimezone` requires restart).
+- S4003 mapping onto PRD FR-6 `OBSERVE` / `PAPER` / `LIVE` postures:
+    - **`OBSERVE`:** `Live Trade.liveTrade: false` (or omitted) — connects IB market data only, evaluates signals/RF, and skips `ibAutotrade.doTrade0` calls and `tradeExecution` setup/writes.
+    - **`PAPER`:** `Live Trade.liveTrade: true` with an IB paper port (`4002` or `7497`) — submits orders to the IB paper account via `ibAutotrade.doTrade0`.
+    - **`LIVE`:** `Live Trade.liveTrade: true` with an IB live port (`4001` or `7496`) — submits orders to the real-money IB account via `ibAutotrade.doTrade0` (permitted only after all PRD §4 and FR-4003-6A acceptance gates pass).
 - Live `lookbackBars` must be >= 1000; the current config uses 3000. Percentile(100) and vwap50 need at least 150 bars, while Wilder ATR14 needs approximately 500 bars to converge bit-exactly. A smaller window can silently diverge from full-history backtests.
 - Flush the last 12 minutes of bars every 8 wall-clock minutes using `dbFlushLookbackMin=12` and `dbFlushEveryMin=8`, excluding the incomplete current minute.
 - Base-live reload whitelist: `w1`, `n1`, `gateTake`, `isDebug` only. w1 must be within the walk-forward grid span [1.5,2.5], n1 an integer in [10,25], and gateTake boolean. Validate/apply `{w1,n1,gateTake}` atomically; defer w1/n1 changes while a position is open under the shared PRD rule.
 - Session keys are `cmeOpenTime` and `cmeCloseTime` in America/New_York.
-- `isConFuture` and `futureExpireDate` select continuous versus specific ES contracts (for example expiry `202609`).
+- `isConFuture` and `futureExpireDate` select continuous versus specific ES contracts on IB (for example expiry `202703` for CME ES March 2027 / `ESH7`).
 - LiveRF adds `Live Trade.rfModelPath`; it does not create a `Live Trade RF` section. Its `isMktOrder`/order semantics must agree with the model bundle's `entryPriceMode`.
 
 ## FR-4003-6 Live Trading
@@ -204,7 +213,7 @@ The following figures are historical verification records, not current acceptanc
     - For long positions, a repeated BUY at the n-bar anchor and current bar increments `sell_stop_n` and extends the long exit anchor by one bar. For shorts, n1 remains anchored to the original SHORT signal without that extension. A reversal closes the old engine trade and starts a new n1 anchor from the new entry-signal bar. Active n1 is snapshotted at entry and config reload is deferred while the position is open.
 8. **Same-bar re-entry:** after SELL or COVER, do not enter BUY or SHORT in the same bar.
 9. **Position equality and ghosts:** broker position should equal strategy position for fixed one-contract trading, subject to rule 13 and operator startup checks. Engine-only ghost positions are intentional, logged and dispatch no orders: ghost-adopted startup trades, entries suppressed by gateTake/session gates, and the stale engine trade after Friday flatten; their later exits are suppressed too. Unexpected broker positions/pending orders, disagreement with a live non-ghost strategy position, or a live strategy position absent at the broker preserve last-known state and block new entries with `ORDER_RECONCILIATION_REQUIRED` until actual IB state reconciles; there is no automatic retry or automatic fatal stop.
-10. **Startup guard:** follow PRD FR-6's operator startup-safety rule; S4003 adds no separate automatic guard. Verify ES is flat with no pending orders before every restart, especially after terminal failure; history loading, connection and reconciliation do not enforce that guard.
+10. **Startup guard:** PRD FR-6 requires a flat account with zero working orders before starting or restarting after terminal failure. This is an operator safety gate for S4003, not an automated startup check: the current `S4003_live.py` / `S4003_liveRF.py` startup path loads MariaDB history and connects to IB without a dedicated existing-exposure fatal stop check, so the operator must manually verify in IB TWS/Gateway that ES is flat with no pending orders before every start/restart (and flatten manually in TWS/Gateway after any attempt-14 terminal failure with an open position).
 11. **CME session and Friday flatten**
     - Weekly open is Monday and weekly close is Friday. Tuesday/Wednesday/Thursday trading is available 24 hours, subject to the daily maintenance break. Saturday/Sunday cannot trade; Sunday Globex bars are warm-up only until the Monday gate opens.
     - Monday open and Friday close come from `cmeOpenTime`/`cmeCloseTime`. Ignore the 17:00-18:00 ET maintenance break Monday-Friday for trading; no bars are expected during that break, weekends or CME holidays.
@@ -215,14 +224,21 @@ The following figures are historical verification records, not current acceptanc
     - SHORT while long: one `doTrade0` call with SELL `positionSize` then SHORT `positionSize`; submit an independent Day SELL order and a GTD SHORT entry with a new one-contract bracket. Their net effect is a 2x sell without expanding the new bracket to 2x. Cancel the old long bracket first.
     - A bracket exit and a new entry signal on the same bar are not allowed.
 13. **Partial-fill assumption:** because position size is small, strategy position accounting assumes no partial fills. This does not remove the shared requirement to audit every actual partial execution.
-14. **S4003 `reqHistoricalData` settings**
-    - `barSizeSetting='1 min'`.
-    - `durationStr='5 minutes'`.
-    - `whatToShow='TRADES'`.
-    - `useRTH=false` because this trades CME futures.
-    - Timestamp/formatDate handling follows the shared PRD without an S4003 override.
-15. **Connection/stream recovery:** use PRD FR-6's 14-attempt retry, reconnect-repair-validation, accepted-gap and terminal-failure rules for both base live and liveRF. Implemented under T4.11/T8.4 and T4.12/T8.5; no S4003 override.
-16. **Queued order dispatch:** use PRD FR-6's immutable queue, callback guard, main-loop execution and failure-safe reconciliation for both base live and liveRF. Implemented under T4.13/T8.6; offline tests and paper-IB reversal/failure validation are complete. No S4003 override.
+14. **S4003 IB market-data stream, contract qualification, per-leg TIF, and IB event/logging contract**
+    - Qualify the configured IB contract (`ContFuture`, `Future` or `Stock` via `ib.qualifyContracts(...)`) before data/order use and log full contract name, `localSymbol`, expiry, exchange and currency on screen and in the debug log regardless of `isDebug`. Non-stream IB error callbacks always log request ID, error code/message and supplied contract even when `isDebug=false`.
+    - Live `ib.reqHistoricalData(..., keepUpToDate=True)` settings (`bars.updateEvent` -> `on_bar_update(bars, has_new_bar)`):
+        - `barSizeSetting='1 min'`, `durationStr='5 minutes'`, `whatToShow='TRADES'`, `useRTH=False` (CME Globex futures), `formatDate=1`.
+        - Convert timezone-aware IB timestamps to `America/New_York` and treat naive IB stream timestamps as already ET; startup/reconnect gap backfill uses `ibMarketData.getAllTypesTicketDataWithTimeFromIB` (`formatDate=2` UTC -> `America/New_York` -> ET-naive, matching `VS_0001_docs/VS_6003_design.md` FR-6003-2).
+    - Concrete IB per-leg order TIF in `ibAutotrade.doTrade0` (`orderTimeoutSec` forwarded on every call; `isIntraDay` is reserved and never downgrades bracket children to `Day`; verify with `VS_0008_liveTrade/IB/autotrade/test` and keep `ibAutotrade.md` aligned):
+        - **Entry parent (`BUY`, `SHORT`, reversal entry):** `GTD`, with fresh UTC expiry `actual parent placement time + orderTimeoutSec` serialized as `goodTillDate = "yyyyMMdd-HH:mm:ss"` (never a timezone-less ET wall-clock string). When an entry parent expires unfilled at IB, IB cancels the entire bracket.
+        - **Stop-loss / profit-take bracket children:** `GTC` always (including overnight) until filled or cancelled by reversal/Friday flatten.
+        - **Friday flatten and reversal exit legs:** `Day`.
+    - Concrete IB execution, cancellation and quote-logging integration (implementing PRD FR-6 17-column CSV):
+        - Main-loop quote capture calls `ib.reqMktData()` on the qualified IB contract immediately before each `PLACE_ORDER`, `FILL_ORDER` and `CANCELLED_ORDER` write, polls within a bounded wait, and releases the subscription via `cancelMktData`.
+        - `FILL_ORDER` subscribes to `ib.execDetailsEvent` plus post-call/reconnect reconciliation, de-duplicates by IB `execId`, maps IB `BOT -> BUY` and `SLD -> SELL`, converts IB execution time to `America/New_York` (`YYYY-MM-DD HH:MM:SS±HH:MM`) while storing naive UTC `executionTimeUtc` in MariaDB `tradeExecution`, reads actual commission from IB's `commissionReport` (`0` only when IB explicitly reports zero; blank + debug warning if unavailable without duplicating the row later), and sets `parentOrderId` from the IB order object (`order.orderId` when `order.parentId == 0` on parent/standalone orders; actual `order.parentId` on stop-loss/profit-taking bracket child fills).
+        - `CANCELLED_ORDER` subscribes to `ib.orderStatusEvent` (`Cancelled`, `ApiCancelled`, `Inactive`) plus post-call/reconnect reconciliation, de-duplicating terminal completely-unfilled submitted orders by `orderId`.
+15. **Connection/stream recovery:** use PRD FR-6's 14-attempt retry (`5, 5, 60, 60, 60, 300 x 8` s), IB reconnect-repair-validation (`ibMarketData` backfill + MariaDB upsert), accepted-gap and terminal-failure rules for both base live and liveRF. Implemented under T4.11/T8.4 and T4.12/T8.5; no S4003 override.
+16. **Queued order dispatch:** use PRD FR-6's immutable queue, callback guard in `ibAutotrade.py` (callbacks never call `doTrade0` or `IB.sleep()`), main-loop `IB.sleep(1)` execution on the existing `self.ib` connection and failure-safe IB position/open-order/execution reconciliation for both base live and liveRF. Implemented under T4.13/T8.6; offline tests and paper-IB reversal/failure validation are complete. No S4003 override.
 
 ## FR-4003-6A RF-Enhanced Live Trading (implemented T8.2/T8.3; acceptance pending)
 
@@ -238,7 +254,7 @@ Shared RF lifecycle, model validation, inference, veto persistence, promotion an
     - `outputFolder/S4003_liveRF_signals.log`, using the shared 17-column schema and parent-fill mapping in PRD FR-6, with `programName=S4003_liveRF.py`.
     - `outputFolder/S4003_liveRF_debug.log` and `outputFolder/S4003_liveRF_doTrade0_debug.log`.
     - Base live uses `outputFolder/S4003_live_signals.log` and `outputFolder/trade_debug.log`; its configured signal log is `C:/Project/ProjectLife/VSCode Algo Workspace DataFile/VS_4003_20260827_ES/liveTrade/S4003_live_signals.log`.
-7. **Daily promotion specialization:** run `python backtest.py --strategy S4003` after DB/hole checks with a rolling Backtest Test window ending at the latest complete day. Review BEST PARAMETERS and `S4003_4_randomforest_results.csv` for all targets, samples/folds, features, thresholds and metadata. A documented rolling training start may be 60 calendar days earlier when samples suffice. Candidate/active paths and manual restart/promotion behavior follow PRD FR-6A.
+7. **Daily promotion specialization:** run `python backtest.py --strategy S4003` after MariaDB ingestion/hole checks (`python ingest.py --source 6003` and `python ingest.py --source 6003 --check` per `VS_0001_docs/VS_6003_design.md`) with a rolling Backtest Test window ending at the latest complete day. Review BEST PARAMETERS and `S4003_4_randomforest_results.csv` for all targets, samples/folds, features, thresholds and metadata. A documented rolling training start may be 60 calendar days earlier when samples suffice. Candidate/active paths and manual restart/promotion behavior follow PRD FR-6A.
 8. **Verification/status:** wrapper selection, missing-file and argument-forwarding tests are implemented. RF offline tests cover S0001 alignment/order/warm-up, threshold equality/directions, persistent vetoes, unavailable fallback, daily stops, model validation/restart/rollback, separate logs, frozen-model independent-reference parity and sub-minute inference. Go-live still requires an operator-promoted model, base acceptance, RF-specific OOS/look-ahead/Monte Carlo/risk review and paper OBSERVE/order/cleanup validation.
 
 ## S4003 Acceptance Specialization
@@ -259,7 +275,7 @@ This section records the concrete `6 liveTrade/S4003_live.py` implementation wit
 - Database environment loading follows PRD FR-7. `_load_db_env()` uses `VS_0002_config/.env` only when available and does not overwrite existing process variables.
 - The complete injection signature is `S4003LiveTrade(config=None, do_trade_fn=None, prepare_fn=None, fetch_history_fn=None, save_df_fn=None, ensure_execution_table_fn=None, save_execution_fn=None, ib_factory=None, sleep_fn=None)`. These hooks replace configuration, IB creation, sleeping and external persistence functions for offline tests; `None` selects normal implementations.
 - There are no command-line arguments or `argparse` parsing in `S4003_live.py`.
-- Streaming and gap backfill are fixed to 1-minute bars and `MIN_BARS=150`, independently of the `timeFrame` YAML value. Bar/execution timestamp conventions follow PRD FR-1 and FR-6.
+- Streaming and gap backfill are fixed to 1-minute bars and `MIN_BARS=150`, independently of the `timeFrame` YAML value. Bar/execution timestamp conventions follow `VS_0001_docs/VS_6003_design.md` FR-6003-2, FR-4003-6 and PRD FR-6.
 
 ### Parameter fallback and usage reference
 
@@ -379,7 +395,10 @@ The following are constructor fallbacks, not claims about a particular operator'
 - `loadStrategyConfig(config_path=None)` reads the S4003 `Strategy` mapping from local YAML. `strategyS4003.applyStrategyConfig(config)` copies those values to class attributes before Live Trade overrides.
 - `strategyS4003._prepare(df)` normalizes OHLCV and computes shifted `buySig/shortSig` through `_normalize_df()`, `_compute_indicators()` and `_compute_signals()`. Its indicators include ATR14, `max3BarAtr14_1`, VWAP50, regression slopes and body/percentile/low-bar conditions.
 - `_simulate_fast(O,H,L,C,atr14,max3,buy,shr,dts,start_pos,profit_mult,stop_period1,entry_limit_atr_frac,limit_mode,commission_per_trade,point_value,num_contracts,initial_capital,simulate_stop_profit=True)` is the list-based transcription of `strategyS4003._simulate`, returning `(trades,equity)`. Its default preserves research behavior; live passes `False` so broker brackets own stop/profit while n-bar remains enabled. Importing walk-forward also installs process-local fast `_lin_reg_slope` and `_bars_since_min` helpers without changing `S4003_strategy.py` on disk.
-- `load_1Min_data_from_db`, `ibMarketData.getAllTypesTicketDataWithTimeFromIB`, `mariaDb.saveDfToTicker5Min`, `mariaDb.ensureTradeExecutionTable`, `mariaDb.saveTradeExecution` and `doTrade0` are shared project helpers; their signatures and behavior are specified in PRD FR-8 rather than duplicated here.
+- `ib_insync` runtime integration uses `IB.connect/disconnect/sleep/trades` for socket management, main-loop `IB.sleep(1)` pumping and order snapshots; `IB.qualifyContracts(...)` on `ContFuture`, `Future` or `Stock` before data/order use; `IB.reqHistoricalData(..., keepUpToDate=True)` and `bars.updateEvent` for seeded/continuing 1-minute bars; `IB.reqMktData(...)` / `IB.cancelMktData(...)` for logging-time quotes; and `IB.execDetailsEvent` / `IB.orderStatusEvent` for fills and cancellations.
+- `ibMarketData.getAllTypesTicketDataWithTimeFromIB(conn1, symbolName, startDate, startTime, endDate, endTime, period1, tickerType, isConFuture=True, futureExpireDate=None, futureExchange=None)` in `VS_0006_dataFunc/VS_6000_DataSource/ibMarketData.py` fetches bounded historical intraday chunks from IB (`formatDate=2` UTC -> `America/New_York` -> ET-naive), filters to the requested interval, and returns `symbolName,date,time,OHLC,volume` rows. S4003 live startup and reconnect backfill pass the existing `self.ib` connection (`conn1=self.ib`) with `period1=1`.
+- `doTrade0(auto_trade, contract, buy, sell, short, cover, limit_price, stop_loss_price, profit_take_price, num_contracts, ib_controller_tick_size, is_intra_day, is_mkt_order, max_num_tick_size4_buy_short_slippage, max_num_tick_size4_stp_lmt_order_slippage, symbol_type, *, port=4002, host='127.0.0.1', client_id=1, orderTimeoutSec=300, ...)` in `VS_0008_liveTrade/ibAutotrade.py` ensures connectivity (reusing `self.ib` when passed as `auto_trade`), rejects callback-context calls before any connection or submission, qualifies the contract if needed, reads IB positions/market data, validates flags/prices, applies slippage and tick rounding (`ib_controller_tick_size / 10000`), and submits exits, entry brackets (`GTD` parent + `GTC` stop/profit children) and reversals (`Day` exit + `GTD` entry with 1x bracket), returning `1` when an order action was placed and `0` otherwise.
+- `load_1Min_data_from_db`, `mariaDb.saveDfToTicker5Min`, `mariaDb.ensureTradeExecutionTable` and `mariaDb.saveTradeExecution` are shared MariaDB helpers specified in PRD FR-8.
 
 ### Base-live model boundary
 

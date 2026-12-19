@@ -11,7 +11,7 @@ The implemented module:
 - connect to a running Futu OpenD instance and submit orders through it;
 - leave `VS_0008_liveTrade/ibAutotrade.py` unchanged.
 
-The initial module is an order-execution adapter, not a new trading strategy. Signal generation, market-data ingestion, walk-forward tests, and strategy configuration are outside this phase. No existing strategy or root live-trade wrapper is switched from IB to Futu implicitly.
+The initial module is an order-execution adapter, not a new trading strategy. Signal generation, market-data ingestion, walk-forward tests, and strategy configuration are outside this phase. No existing strategy or root live-trade wrapper is switched from IB to Futu implicitly. Strategy S4007 (`VS_4000_strategy/VS_4007_20261210_ES/6 liveTrade/S4007_liveRF.py`, `VS_0001_docs/VS_4007_design.md` FR-4007-7) is the first strategy explicitly integrated with `futuAutotrade.py` for `SIMULATE`/`REAL` order execution while keeping IB for 1-minute market-data streaming (`SIMULATE` paper verified 2026-12-14; `REAL` remains NO-GO).
 
 ## Sources and confirmed Futu constraints
 

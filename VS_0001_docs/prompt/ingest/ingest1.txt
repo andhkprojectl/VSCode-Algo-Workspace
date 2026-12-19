@@ -1,0 +1,15 @@
+Enhance Data Ingestion
+1. current Data Ingestion only get data from IB from VS_0006_dataFunc/VS_6003_GetMarketDataToDb, change Data Ingestion logic to support various source (e.g. IB, HKJC horse)
+2. Existing data ingestion command is "python ingest.py". change command to "python ingest.py --source <number>". <number> is middle name of sub folder name VS_0006_dataFunc
+3. sub folder name VS_0006_dataFunc naming convention is VS_<number>_<desc>, <desc> is description of the sub folder, e.g. VS_6003_GetMarketDataToDb
+4. E.g. running "python ingest.py --source 6003" call a program name in folder VS_0006_dataFunc/VS_6003_GetMarketDataToDb
+5. The program name mark in config.yaml within sub folder, program_name=<program_name>. Each sub folder suppose has its specific, individual configuration file config.yaml
+6. E.g. VS_0006_dataFunc/VS_6003_GetMarketDataToDb\config.yaml, below means if run "python ingest.py --source 6003", actually run program VS_0006_dataFunc/VS_6003_GetMarketDataToDb/1min/ingest.py
+    Ingest:
+    program_name=1min/ingest.py
+7. existing "VSCode Algo Workspace\config.yaml" actually only support VS_0006_dataFunc/VS_6003_GetMarketDataToDb/1min/ingest.py, move "VSCode Algo Workspace/config.yaml" to "VSCode Algo Workspace/VS_0006_dataFunc/VS_6003_GetMarketDataToDb/config.yaml". add a additional line program_name=1min/ingest.py
+8. update existing mark down file AGENTS.md, VS_0001_docs/ARCHITECTURE.md, README.txt for the changes
+9. add 2 files VS_0001_docs/VS_6003_design.md
+10. Data ingestion in the future support other source, not only from broker IB, e.g. from other broker or from other company providing data and not only API, e.g. support data source from csv file. 
+11. Data ingestion information in existing VS_0001_docs/PRD.md, which is dedicated to VS_0006_dataFunc/VS_6003_GetMarketDataToDb, move to VS_0001_docs/VS_6003_design.md. PRD.md only keep generic data ingestion information related to all source described in point 10 above. Not only move section "FR-1 Data Ingestion (non-live)" related to VS_6003_GetMarketDataToDb but also other section related to VS_6003_GetMarketDataToDb in PRD.md
+

@@ -143,7 +143,7 @@ Live Trade:
   lookbackBars: 3000            # rolling warm-up window per evaluation (~2 trading days of 1-min bars)
   # FR-6 init gap backfill (ingest.py logic: ibMarketData.getAllTypesTicketDataWithTimeFromIB)
   isConFuture: true             # continuous future; false = specific contract (futureExpireDate)
-  futureExpireDate: null        # e.g. "202609"; only used when isConFuture = false
+  futureExpireDate: null        # e.g. "202703" (CME ES March 2027, ESH7); only used when isConFuture = false
   # FR-6 periodic DB persist: every dbFlushEveryMin minutes write the last
   # dbFlushLookbackMin minutes of bars (current minute bar excluded) to tableName
   dbFlushEveryMin: 8

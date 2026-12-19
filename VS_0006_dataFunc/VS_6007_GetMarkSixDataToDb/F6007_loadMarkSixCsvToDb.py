@@ -1,13 +1,18 @@
+import argparse
 import csv
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 
 import mysql.connector
+import yaml
 from dotenv import load_dotenv
 
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
+SOURCE_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = SOURCE_DIR / "config.yaml"
 DEFAULT_CSV_PATH = Path(
     r"C:\Project\ProjectLife\VSCode Algo Workspace DataFile\csvExcelAll"
     r"\hkjc_marksix_results_VS_6007_20261128 V3.csv"
@@ -148,14 +153,63 @@ def _readMarkSixCsv(csv_path):
     return records
 
 
-def loadMarkSixCsvToDb(csv_path=DEFAULT_CSV_PATH):
+def _validateTableName(table_name):
+    name = str(table_name or "").strip()
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        raise ValueError(f"Invalid SQL table name: {table_name!r}")
+    return name
+
+
+def _buildCreateTableSql(table_name):
+    safe_table = _validateTableName(table_name)
+    if safe_table == TABLE_NAME:
+        return CREATE_TABLE_SQL
+    return CREATE_TABLE_SQL.replace(
+        "CREATE TABLE IF NOT EXISTS HKMarkSix (",
+        f"CREATE TABLE IF NOT EXISTS {safe_table} (",
+        1,
+    )
+
+
+def _buildUpsertSql(table_name):
+    safe_table = _validateTableName(table_name)
+    if safe_table == TABLE_NAME:
+        return UPSERT_SQL
+    return UPSERT_SQL.replace(
+        "INSERT INTO HKMarkSix (",
+        f"INSERT INTO {safe_table} (",
+        1,
+    )
+
+
+def loadIngestConfig(configPath=CONFIG_PATH):
+    """Read the `Ingest` section from VS_6007_GetMarkSixDataToDb/config.yaml."""
+    with open(configPath, encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    ingest = cfg.get("Ingest") if isinstance(cfg, dict) else None
+    if not isinstance(ingest, dict) or not ingest:
+        raise KeyError(f"Section 'Ingest' not found in {configPath}")
+    return ingest
+
+
+def loadMarkSixCsvToDb(
+    csv_path=DEFAULT_CSV_PATH,
+    table_name=TABLE_NAME,
+    batch_size=BATCH_SIZE,
+):
+    safe_table = _validateTableName(table_name)
+    batch_size = int(batch_size)
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
+    create_sql = _buildCreateTableSql(safe_table)
+    upsert_sql = _buildUpsertSql(safe_table)
     records = _readMarkSixCsv(csv_path)
     connection = _connectDb()
     cursor = connection.cursor()
     try:
-        cursor.execute(CREATE_TABLE_SQL)
-        for start in range(0, len(records), BATCH_SIZE):
-            cursor.executemany(UPSERT_SQL, records[start:start + BATCH_SIZE])
+        cursor.execute(create_sql)
+        for start in range(0, len(records), batch_size):
+            cursor.executemany(upsert_sql, records[start:start + batch_size])
         connection.commit()
     except Exception:
         connection.rollback()
@@ -164,9 +218,23 @@ def loadMarkSixCsvToDb(csv_path=DEFAULT_CSV_PATH):
         cursor.close()
         connection.close()
 
-    print(f"Loaded {len(records)} Mark Six draws into IBTradingDb.{TABLE_NAME}.")
+    print(f"Loaded {len(records)} Mark Six draws into IBTradingDb.{safe_table}.")
     return len(records)
 
 
 if __name__ == "__main__":
-    loadMarkSixCsvToDb()
+    ap = argparse.ArgumentParser(
+        description="HKJC Mark Six CSV -> MariaDB ingestion (source 6007).")
+    ap.add_argument("--config", default=None,
+                    help="Override path to VS_6007 config.yaml")
+    args = ap.parse_args()
+    active_config_path = Path(args.config) if args.config else CONFIG_PATH
+    if active_config_path.is_file():
+        cfg = loadIngestConfig(active_config_path)
+        loadMarkSixCsvToDb(
+            csv_path=cfg.get("csvPath", DEFAULT_CSV_PATH),
+            table_name=cfg.get("tableName", TABLE_NAME),
+            batch_size=cfg.get("batchSize", BATCH_SIZE),
+        )
+    else:
+        loadMarkSixCsvToDb()

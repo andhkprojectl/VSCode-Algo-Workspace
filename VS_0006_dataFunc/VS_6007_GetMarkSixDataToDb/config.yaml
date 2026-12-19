@@ -1,0 +1,12 @@
+# =============================================================================
+# config.yaml (VS_6007_GetMarkSixDataToDb) - HKJC Mark Six CSV ingestion config
+# Dispatched via: python ingest.py --source 6007
+# Credentials are NOT stored here - they live in VS_0002_config/.env
+# (DB_HOST / DB_PORT / DB_USER / DB_PASSWORD / DB_NAME, see .env.example).
+# =============================================================================
+
+Ingest:
+  program_name: F6007_loadMarkSixCsvToDb.py
+  csvPath: "C:/Project/ProjectLife/VSCode Algo Workspace DataFile/csvExcelAll/hkjc_marksix_results_VS_6007_20261128 V3.csv"
+  tableName: HKMarkSix
+  batchSize: 1000

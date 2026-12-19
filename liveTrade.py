@@ -3,11 +3,11 @@ liveTrade.py
 ============
 Wrapper for live trade mode (TASKS.md T7.6/T8.3).
 
-CLI arguments: --strategy <id>  (e.g. S4003)
+CLI arguments: --strategy <id>  (e.g. S4003, S4007)
 Runs the live trade file with folder prefix <id> under VS_4000_strategy.
-For S4003, `python liveTrade.py --strategy S4003` explicitly runs
-`VS_4000_strategy/VS_4003_20260827_ES/6 liveTrade/S4003_liveRF.py`; a missing RF
-file is an error and never falls back to the pure-AFL base program.
+For S4003 and S4007, `python liveTrade.py --strategy <id>` explicitly runs
+`<folder>/6 liveTrade/<id>_liveRF.py`; a missing RF file is an error and never
+falls back to a base `*_live.py` program.
 
 Any extra arguments are forwarded to the strategy live trade program.
 When launched outside the workspace virtual environment, the wrapper re-runs
@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent
 STRATEGY_ROOT = ROOT / "VS_4000_strategy"
 MODE_FOLDER = "6 liveTrade"
 FILE_SUFFIX = "_live.py"
+EXPLICIT_RF_STRATEGIES = ("S4003", "S4007")
 
 
 def findProjectPython():
@@ -51,7 +52,7 @@ def normalizeStrategyId(raw):
 
 
 def findStrategyProgram(strategy_id):
-    """Locate the strategy's live program, with explicit S4003 RF dispatch."""
+    """Locate the strategy's live program, with explicit RF dispatch for S4003/S4007."""
     sid = normalizeStrategyId(strategy_id)
     num = sid[1:]
     candidates = sorted(STRATEGY_ROOT.glob(f"VS_{num}_*"))
@@ -63,13 +64,13 @@ def findStrategyProgram(strategy_id):
             f"available: {available}")
     strategy_dir = candidates[0]
     mode_dir = strategy_dir / MODE_FOLDER
-    if sid == "S4003":
+    if sid in EXPLICIT_RF_STRATEGIES:
         rf_program = mode_dir / f"{sid}_liveRF.py"
         if rf_program.exists():
             return rf_program
         raise FileNotFoundError(
             f"required RF live trade program {rf_program} not found; "
-            "the base S4003_live.py program will not be used as a fallback")
+            f"a base {sid}_live.py program will not be used as a fallback")
     exact = mode_dir / f"{sid}{FILE_SUFFIX}"
     if exact.exists():
         return exact

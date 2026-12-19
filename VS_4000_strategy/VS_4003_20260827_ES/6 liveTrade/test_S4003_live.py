@@ -320,15 +320,15 @@ def test_startup_contract_identity_goes_to_console_and_debug_log(tmp_path, capsy
     cfg["isDebug"] = True
     trader = S4003LiveTrade(cfg, do_trade_fn=TradeStub())
     trader.contract = SimpleNamespace(
-        localSymbol="ESZ6", lastTradeDateOrContractMonth="20261218",
+        localSymbol="ESH7", lastTradeDateOrContractMonth="20270319",
         exchange="CME", currency="USD")
     trader.ib = SimpleNamespace(reqContractDetails=lambda contract: [
         SimpleNamespace(longName="E-mini S&P 500")])
 
     trader.log_contract_identity()
 
-    expected = ("IB contract fullName=[E-mini S&P 500];localSymbol=[ESZ6];"
-                "expiry=[20261218];exchange=[CME];currency=[USD]")
+    expected = ("IB contract fullName=[E-mini S&P 500];localSymbol=[ESH7];"
+                "expiry=[20270319];exchange=[CME];currency=[USD]")
     assert expected in capsys.readouterr().out
     assert expected in (tmp_path / DEBUG_LOG_NAME).read_text()
     assert not (tmp_path / SIGNAL_LOG_NAME).exists()
@@ -401,7 +401,7 @@ def test_trade_debug_log_writes_has_new_bar_event(tmp_path):
 def test_non_stream_ib_rejection_is_operational_when_debug_disabled(tmp_path):
     trader = S4003LiveTrade(
         make_config(tmp_path, live_trade=False), do_trade_fn=TradeStub())
-    contract = SimpleNamespace(localSymbol="ESZ6")
+    contract = SimpleNamespace(localSymbol="ESH7")
 
     trader.on_ib_error(55, 201, "Order rejected", contract)
 
@@ -409,7 +409,7 @@ def test_non_stream_ib_rejection_is_operational_when_debug_disabled(tmp_path):
     assert "reqId=[55]" in log
     assert "code=[201]" in log
     assert "message=[Order rejected]" in log
-    assert "ESZ6" in log
+    assert "ESH7" in log
     assert not (tmp_path / SIGNAL_LOG_NAME).exists()
 
 
@@ -1392,7 +1392,7 @@ def retry_trader(tmp_path, ib, sleeps):
         make_config(tmp_path, live_trade=False), do_trade_fn=TradeStub(),
         ib_factory=lambda: ib, sleep_fn=sleeps.append)
     trader.bars_df = flat_df(n=1, start="2025-08-01 08:59")
-    trader.build_contract = lambda ib: SimpleNamespace(localSymbol="ESZ6")
+    trader.build_contract = lambda ib: SimpleNamespace(localSymbol="ESH7")
     trader.log_contract_identity = lambda: None
     backfill_calls = []
     trader.backfill_gap_from_ib = lambda: backfill_calls.append(1) or 0
@@ -1818,7 +1818,7 @@ def test_reconnect_repairs_before_stream_and_reconciliation(tmp_path):
     trader = S4003LiveTrade(
         make_config(tmp_path, live_trade=False), do_trade_fn=TradeStub())
     trader.ib = object()
-    trader.build_contract = lambda ib: SimpleNamespace(localSymbol="ESZ6")
+    trader.build_contract = lambda ib: SimpleNamespace(localSymbol="ESH7")
     trader.log_contract_identity = lambda: None
     trader._repair_reconnect_history = lambda now=None: events.append("repair") or True
     trader._subscribe_live_bars = lambda reconnect=False: events.append("subscribe")

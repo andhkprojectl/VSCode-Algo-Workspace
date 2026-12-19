@@ -6,6 +6,10 @@ from zoneinfo import ZoneInfo
 import yaml
 from dotenv import load_dotenv
 
+# Add local 1min dir to sys.path so hole_check can be imported from any cwd
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 # Add VS_6000_DataSource dir to sys.path so ibMarketData can be imported
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "VS_6000_DataSource"))
 
@@ -17,7 +21,8 @@ import mariaDb
 import hole_check
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[3]
-CONFIG_PATH = WORKSPACE_ROOT / "config.yaml"
+SOURCE_DIR = Path(__file__).resolve().parents[1]
+CONFIG_PATH = SOURCE_DIR / "config.yaml"
 
 
 def _load_bars_for_check(cfg, start_dt, end_dt):
@@ -45,37 +50,49 @@ def _load_bars_for_check(cfg, start_dt, end_dt):
 
 
 def loadIngestConfig(configPath=CONFIG_PATH):
-    """Read the `Ingest` section from global strategy config config.yaml (workspace root)."""
+    """Read the `Ingest` section from VS_6003_GetMarketDataToDb/config.yaml."""
     with open(configPath, encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
-    ingest = cfg.get("Ingest")
-    if not ingest:
+    ingest = cfg.get("Ingest") if isinstance(cfg, dict) else None
+    if not isinstance(ingest, dict) or not ingest:
         raise KeyError(f"Section 'Ingest' not found in {configPath}")
     return ingest
 
 
 # ==========================================
-# Ingest: fetch market data from IB and save to MariaDB.
-# Also: python ingest.py --check  (FR-6 data-completeness SOP hole check,
-# DB-only, exit 1 when holes remain so it can gate live startup).
-# Logic and function same as DB_NQ_20250101_20260702_1Min.py, but all
-# parameters come from config.yaml (workspace root) section `Ingest` (T6.1).
+# Ingest (source 6003): fetch market data from IB and save to MariaDB.
+# Dispatched via: python ingest.py --source 6003
+# Also: python ingest.py --source 6003 --check  (data-completeness SOP hole
+# check, DB-only, exit 1 when holes remain so it can gate live startup).
+# Parameters come from VS_0006_dataFunc/VS_6003_GetMarketDataToDb/config.yaml
+# section `Ingest` (VS_0001_docs/VS_6003_design.md).
 # ==========================================
 if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser(
+        description="IB -> MariaDB market-data ingestion (source 6003).")
+    ap.add_argument("--check", action="store_true",
+                    help="Run DB-only 1-min hole check (exit 1 if holes remain)")
+    ap.add_argument("--config", default=None,
+                    help="Override path to VS_6003 config.yaml")
+    args = ap.parse_args()
+    active_config_path = Path(args.config) if args.config else CONFIG_PATH
+
     # Load credentials (DB_HOST, DB_USER, DB_PASSWORD, ...) from VS_0002_config/.env
     dotenv_path = WORKSPACE_ROOT / "VS_0002_config" / ".env"
     if dotenv_path.exists():
-        load_dotenv(dotenv_path=dotenv_path)
+        load_dotenv(dotenv_path=dotenv_path, override=False)
         print(f"Loaded .env from: {dotenv_path}")
     else:
         print(f"ERROR: .env file not found at {dotenv_path}")
 
-    cfg = loadIngestConfig()
-    print(f"Ingest parameters from {CONFIG_PATH}:")
+    cfg = loadIngestConfig(active_config_path)
+    print(f"Ingest parameters from {active_config_path}:")
     for k, v in cfg.items():
         print(f"  {k}: {v}")
 
-    if "--check" in sys.argv:
+    if args.check:
         # FR-6 data-completeness SOP: DB-only hole check, exit 1 when holes
         # remain so it can gate live startup. Fill via normal ingest upsert.
         start_dt = datetime.strptime(f"{cfg['startDate']}{cfg['startTime']}",

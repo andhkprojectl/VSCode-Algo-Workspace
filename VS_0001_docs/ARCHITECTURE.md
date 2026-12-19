@@ -5,12 +5,19 @@
 ### Foundation
 | Component | File/Folder | Responsibility |
 | --- | --- | --- |
-| Config | `config.yaml` | Global parameters applied to whole workspace |
-| Ingest | ``VS_6003_GetMarketDataToDb` | Connect, request historical bars, subscribe live bars, save to Database|
+| Config | `VS_0002_config/config.yaml` + local `config.yaml` | Shared workspace defaults (`VS_0002_config/config.yaml`), per-source ingestion config (`VS_0006_dataFunc/VS_<number>_<desc>/config.yaml`), and per-strategy config (`VS_4000_strategy/*/config.yaml`); credentials strictly in `VS_0002_config/.env` |
+| Ingest | `ingest.py` + `VS_0006_dataFunc/VS_<number>_<desc>` | Multi-source data ingestion (`python ingest.py --source <number>`): dispatches via subfolder `config.yaml` (`Ingest.program_name`) across broker APIs (e.g. `6003` IB), external providers/CSV loaders (e.g. `6007` HKJC Mark Six), and future sources |
 | Strategy | `VS_4000_strategy` | Each sub folder is an individual strategy include prelimiary test, backtest, walkforward test, other test and live trade |
 | Test | `VS_0003_test` | Include tools, generic function for different test |
 | LiveTrade | `VS_0008_liveTrade` | Include tools, generic function for live trade or paper trade |
 | Docs | `VS_0001_docs` | Include mark down file and text file to describe workspace |
+
+### Data Ingestion (Multi-Source & `VS_6003`)
+- **Role:** Dispatch non-live ingestion across diverse data sources (brokers, external data companies, APIs, CSV/flat files) under `VS_0006_dataFunc/VS_<number>_<desc>`.
+- **Owns:** Root wrapper `ingest.py --source <number>` (with workspace `.venv` Python auto-selection and extra-arg forwarding), `test_ingest.py`, and per-source subfolder `config.yaml` files (`Ingest.program_name`).
+- **Configured sources:**
+  - `6003` (`VS_0006_dataFunc/VS_6003_GetMarketDataToDb`, `Ingest.program_name: 1min/ingest.py`): fetches historical bars from IB TWS/Gateway (`formatDate=2` UTC -> naive US/Eastern `datetime1`) into MariaDB `ticker1Min`/`ticker5Min`, and provides DB-only 1-min hole checking via `python ingest.py --source 6003 --check` (`hole_check.py`). Design: [VS_0001_docs/VS_6003_design.md](VS_6003_design.md).
+  - `6007` (`VS_0006_dataFunc/VS_6007_GetMarkSixDataToDb`, `Ingest.program_name: F6007_loadMarkSixCsvToDb.py`): loads HKJC Mark Six CSV history idempotently into MariaDB `IBTradingDb.HKMarkSix`.
 
 ### Strategy VS_4003
 - **Role:** Implement trading strategy 4003
@@ -19,6 +26,14 @@
 - **RF variant (implemented T8.2 code; acceptance pending):** `S4003_liveRF.py` reuses the base live infrastructure but loads one offline-trained model bundle and applies inference-only RF vetoes plus the selected daily stops, as specified in PRD FR-6A. The model producer is `3 BackTest/S4003_backtest.py`; liveRF is only a consumer.
 - **Depends on:** Maria Db data and data got from Interactive broker; liveRF additionally depends on a validated `Live Trade.rfModelPath` model bundle and the S0001 feature engineer.
 - **Design:** [VS_0001_docs/VS_4003_design.md](VS_0001_docs/VS_4003_design.md)
+
+### Strategy VS_4007
+- **Role:** ES 1-minute Kalman-RSI strategy S4007 (folder `VS_4000_strategy/VS_4007_20261210_ES`): Kalman-RSI entries (`K1`–`K4`, `KM`, `KL`, `KML`; baseline `KML + K4` with multi-minute MACD, ATR-normalized LR slope, ATR15 `minAtr/maxAtr` expansion, and `maxKfDistAtr` extension cap); exits by max-hold `n <= 60` bars, RSI14/Kalman-RSI trailing exit (`E0`–`E3`), ATR15 stop-loss, optional ATR15 profit-take (`3.5` baseline), and Friday 17:00 ET week-close flatten. New entries only Monday 18:00 → Friday 17:00 ET.
+- **Owns:** `strategyS4007` in `2 Strategy/S4007_strategy.py`, `3 BackTest/S4007_backtest.py` (grid search + RF/LR purged walk-forward trainer; producer of `S4007_rf_model.pkl`), `4 Walk Forward Test/S4007_walkforward.py` (60d IIS / 1d OOS + gate), `5 OtherTest/S4007_lookAhead.py`, `5 OtherTest/S4007_monteCarlo.py`, `6 liveTrade/S4007_liveRF.py` (mandatory RF-enhanced live trader: MariaDB + IB 1-min bar stream, `S4007_v2` completed-bar RF veto gate, and Futu OpenD order execution via `VS_0008_liveTrade/futu/futuAutotrade.py` with `Live Trade.liveTrade=false` → `SIMULATE` paper account and `liveTrade=true` → `REAL` live account), local `config.yaml`, `readme.txt`.
+- **Must NOT:** place live orders to IB (`S4007_liveRF.py` uses IB strictly for market data and logging-time `reqMktData` quotes, routing all orders to Futu OpenD); use RF/LR-enhanced results as base §4 acceptance evidence; run grid search or `fit()` inside live callbacks; import from `1 Prelimary Test` at runtime; enable `REAL` (`liveTrade=true`) before T9.4 controlled real-account protection acceptance is explicitly approved.
+- **Depends on:** MariaDB `IBTradingDb.ticker1Min` (ticker `ES`) via `VS_0002_config/.env`; for `S4007_liveRF.py`, additionally IB TWS/Gateway (1-min bar stream/backfill), a promoted `Live Trade.rfModelPath` RF bundle, and a running Futu OpenD instance (`VS_0008_liveTrade/futu/futuAutotrade.py`).
+- **Status:** Phases 0–8 & T9.1–T9.3 complete (59 offline tests). 12-month (`2025-12-12..2026-12-11`) PRD §4 base acceptance: Backtest `PASS` (WR `47.04%`, Sharpe `3.39`, `+103.89%`, DD `13.88%`), Walk-Forward `PASS` (WR `46.01%`, Sharpe `3.80`, `+88.90%`, DD `7.13%`), Look-Ahead `CLEAN`, Monte Carlo `PASS` (bootstrap 95th-pct Max DD `17.21% <= 20%` at `$40,000` capital). Live RF validation: `T9.1` RF bundle promoted, `T9.2` IB `OBSERVE` `PASS` (`47.35 ms` RF inference), `T9.3` Futu OpenD `SIMULATE` paper lifecycle `PASS` on `US.ES2612` (`********0742`, zero final position/orders); `T9.4` `REAL` remains `NO-GO`.
+- **Design/tasks:** [VS_4007_design.md](VS_4007_design.md), [TASKS/VS_4007_task.md](TASKS/VS_4007_task.md)
 
 ### Strategy VS_4006
 - **Role:** Predict the six main Hong Kong Mark Six balls for a requested draw using only earlier draws.
@@ -53,7 +68,9 @@ Refer to `VS_0007_dbAndFile/mariaDB`, schema `IBTradingDb`: `ticker1Min` (1-min 
 
 ### Ingest
 
-`ingest.py` -> VS_6003_GetMarketDataToDb -> ibMarketData ->  getAllTypesTicketDataWithTimeFromIB -> IBClient.connect -> reqHistoricalData(1 min, range) -> save to DB -> disconnect
+`ingest.py --source <number> [extra args]` -> resolve `VS_0006_dataFunc/VS_<number>_<desc>/config.yaml` (`Ingest.program_name`) -> run source program:
+- `--source 6003`: `VS_6003_GetMarketDataToDb/1min/ingest.py` -> `ibMarketData.getAllTypesTicketDataWithTimeFromIB` -> IB TWS/Gateway `reqHistoricalData` -> MariaDB upsert (`--check` runs DB-only `hole_check.py`)
+- `--source 6007`: `VS_6007_GetMarkSixDataToDb/F6007_loadMarkSixCsvToDb.py` -> read HKJC Mark Six CSV -> MariaDB `HKMarkSix` upsert
 
 ### Backtest
 
@@ -71,7 +88,7 @@ Refer to `VS_0007_dbAndFile/mariaDB`, schema `IBTradingDb`: `ticker1Min` (1-min 
 
 ### Live
 
-Implemented RF wrapper (T8.3): `liveTrade.py --strategy S4003` -> `VS_4000_strategy/VS_4003_20260827_ES/6 liveTrade/S4003_liveRF.py`. The RF target is explicit, with an actionable missing-file error and no silent fallback to base. The pure-AFL base remains available only through its direct program path for S4003; other strategy mappings are unchanged.
+Implemented RF wrapper (T8.3/S4007 T8.6): `liveTrade.py --strategy S4003` -> `VS_4000_strategy/VS_4003_20260827_ES/6 liveTrade/S4003_liveRF.py` and `liveTrade.py --strategy S4007` -> `VS_4000_strategy/VS_4007_20261210_ES/6 liveTrade/S4007_liveRF.py` (IB 1-min stream + mandatory RF gate + Futu OpenD `futuAutotrade.doTrade0` execution). Both RF targets are explicit, with actionable missing-file errors and no silent fallback to base. The pure-AFL base remains available only through its direct program path for S4003; other strategy mappings are unchanged.
 
 ### Offline RF training and liveRF inference (implemented T8.2/T8.3 code; acceptance pending)
 

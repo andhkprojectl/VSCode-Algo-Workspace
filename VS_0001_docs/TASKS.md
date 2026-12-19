@@ -4,15 +4,15 @@ This file owns workspace-wide implementation tasks and shared live-trading harde
 
 ## Phase 0 — Foundation
 
-- [x] T0.1 Create `config.yaml` (workspace root): global configuration with section `Ingest` for T1.1. Never store credentials in config.yaml; credentials stay in `VS_0002_config/.env`.
+- [x] T0.1 Migrate workspace-root `config.yaml` to per-source ingestion configuration files under `VS_0006_dataFunc/VS_<number>_<desc>/config.yaml` (with `Ingest.program_name`), including `VS_0006_dataFunc/VS_6003_GetMarketDataToDb/config.yaml` (`program_name: 1min/ingest.py`) and `VS_0006_dataFunc/VS_6007_GetMarkSixDataToDb/config.yaml` (`program_name: F6007_loadMarkSixCsvToDb.py`). Never store credentials in `config.yaml`; credentials stay in `VS_0002_config/.env`.
 
 ## Phase 1 — Ingest
 
-- [x] T1.1 Implement `VS_0006_dataFunc/VS_6003_GetMarketDataToDb/1min/ingest.py` using the existing ingestion program logic. Move symbolName, startDate, startTime, endDate, endTime, period1, tickerType, isConFuture, futureExpireDate and futureExchange from hardcoded values to workspace `config.yaml` under `Ingest`.
+- [x] T1.1 Implement `VS_0006_dataFunc/VS_6003_GetMarketDataToDb/1min/ingest.py` (`VS_0001_docs/VS_6003_design.md`) reading `VS_0006_dataFunc/VS_6003_GetMarketDataToDb/config.yaml` (`Ingest`) with `--check` hole checking and `--config` override, and configure `VS_0006_dataFunc/VS_6007_GetMarkSixDataToDb/F6007_loadMarkSixCsvToDb.py` to read its subfolder `config.yaml`.
 
 ## Phase 7 — CLI command programs
 
-- [x] T7.1 Implement `ingest.py` as the wrapper for `VS_0006_dataFunc/VS_6003_GetMarketDataToDb/1min/ingest.py`.
+- [x] T7.1 Implement multi-source `ingest.py --source <number>` to resolve `VS_0006_dataFunc/VS_<number>_<desc>/config.yaml` (`Ingest.program_name`), auto-select workspace `.venv` Python, forward extra arguments (e.g. `--check`, `--config`), and verify with `test_ingest.py`.
 - [x] T7.2 Implement `backtest.py --strategy <id>` to resolve and run the backtest program for the strategy folder with the matching ID prefix under `VS_4000_strategy`.
 - [x] T7.3 Implement `walkforward.py --strategy <id>` to resolve and run the strategy's walk-forward program.
 - [x] T7.4 Implement `lookAhead.py --strategy <id>` to resolve and run the strategy's look-ahead program.
@@ -79,5 +79,7 @@ These tasks define shared behavior and its reference verification. Each strategy
 | Subsystem | Status |
 | --- | --- |
 | VS_4003 | See [TASKS/VS_4003_tasks.md](TASKS/VS_4003_tasks.md) for strategy tasks, evidence and pending acceptance (21/24). |
+| VS_4006 | See [TASKS/VS_4006_tasks.md](TASKS/VS_4006_tasks.md) for Mark Six research tasks and `NO_PREDICTIVE_EDGE` verdict. |
+| VS_4007 | See [TASKS/VS_4007_task.md](TASKS/VS_4007_task.md) for ES 1-min Kalman-RSI tasks: Phases 0–8 & T9.1–T9.3 complete (59 offline tests; 12m Backtest/WF/Look-Ahead/Monte Carlo 4/4 `PASS`; `6 liveTrade/S4007_liveRF.py` IB `OBSERVE` & Futu OpenD `SIMULATE` paper `PASS`); `T9.4` `REAL` remains `NO-GO`. |
 | VS_0008_liveTrade (`doTrade0` per-leg TIF + orderTimeoutSec) | Code and offline tests done. |
-| VS_0006_dataFunc (FR-6 data-completeness hole checker) | Code and offline tests done. |
+| VS_0006_dataFunc (Multi-source `ingest.py --source <number>`, `VS_6003` IB ingestion + hole checker, `VS_6007` CSV ingestion) | Code, `VS_0001_docs/VS_6003_design.md`, and offline tests (`test_ingest.py`, `test_ingest_holes.py`) done. |

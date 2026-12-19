@@ -1,0 +1,209 @@
+# =============================================================================
+# VS_4007_20261210_ES - local strategy configuration (ES 1-min Kalman-RSI)
+# Design: VS_0001_docs/VS_4007_design.md   Tasks: VS_0001_docs/TASKS/VS_4007_task.md
+# Credentials are NOT stored here - they live in VS_0002_config/.env
+# (DB_HOST / DB_PORT / DB_USER / DB_PASSWORD / DB_NAME / FUTU_UNLOCK_PASSWORD,
+# see .env.example). No Ingest section change.
+# =============================================================================
+
+# --- T1.1: strategy class strategyS4007 in "2 Strategy/S4007_strategy.py" ---
+Strategy:
+  symbolName: ES
+  tickerType: FU                # FU = future, ST = stock
+  futureExchange: CME
+  timeFrame: 1min
+  tableName: ticker1Min         # MariaDB IBTradingDb table holding 1-min bars
+  initCapital: 40000.0          # USD
+  commissionPerTrade: 14.50     # USD per completed round trip (PRD FR-3)
+  commissionType: 1             # 1 = per trade, 2 = per trade * contracts
+  positionSize: 1               # contracts
+  pointValue: 50.0              # USD per index point (ES)
+  tickSize: 0.25
+  riskFreeAnnual: 0.03          # Sharpe risk-free rate (prompt: constant annual 3%)
+  entryPriceMode: market        # entry at next-bar Open
+  atrMode: wilder
+  atrPeriod: 15                 # atr15, taken at the signal bar (entry bar excluded)
+  warmupBars: 500               # bars at the start of any loaded series that cannot trade
+  warmupDays: 10                # calendar days loaded before startDate for indicator warm-up
+  # ---- entry (FR-4007-2.2): Kalman-RSI momentum breakout + MACD + LR slope + ATR/extension regime ----
+  entryMode: KML                # K1 | K2 | K3 | K4 | KM | KL | KML
+  krsiTrigger: K4               # K1 level | K2 midline | K3 signal-line | K4 momentum breakout
+  krsiPeriod: 21
+  kfQ: 0.05                     # Kalman process noise
+  kfR: 1.0                      # Kalman measurement noise
+  krsiLow: 35                   # K4 SHORT below 35 (K1 BUY above 35)
+  krsiHigh: 65                  # K4 BUY above 65 (K1 SHORT below 65)
+  krsiSignalPeriod: 5           # EMA signal line of krsi (K3); 0 disables
+  krsiMidCap: 50                # K3: long only when krsi < cap, short when krsi > 100-cap
+  macdFast: 24                  # 2-min equivalent MACD on 1-min bars
+  macdSlow: 52
+  macdSignal: 18
+  lrPeriod: 30
+  lrMinSlope: 0.0
+  lrMinSlopeAtr: 0.03           # |lr_slope| > lrMinSlopeAtr * atr15 (ATR-normalized trend slope)
+  minAtr: 2.5                   # minimum signal-bar ATR15 (pts) so 1 ATR >> $14.50 commission
+  maxAtr: 6.0                   # cap extreme flash/macro-spike ATR15 bars (>6 pts) to bound tail DD
+  maxKfDistAtr: 2.0             # |Close - kf_close| <= 2.0 * atr15 (avoid chasing overextended spikes)
+  volSmaPeriod: 200             # causal rolling mean period for ATR15 expansion check
+  volRatioMin: 1.10             # require atr15 > volRatioMin * SMA(atr15, volSmaPeriod)
+  # ---- exit (FR-4007-2.3 .. 2.5) ----
+  exitMode: E0                  # E0 n-bar/stop/profit | E1 rsi14 | E2 krsi | E3 buffered krsi
+  exitRsiPeriod: 14
+  exitRsiBuffer: 10.0           # E3 RSI drop buffer from peak after xBars
+  xBars: 12                     # first RSI-trail comparison at signal bar + xBars
+  nBars: 60                     # max hold, must be <= 60
+  stopAtrMult: 2.0              # stop = entry -/+ stopAtrMult * atr15
+  profitAtrMult: 3.5            # profit take = entry +/- 3.5 * atr15 (< 4 * atr15)
+  # ---- session (FR-4007-2.7) ----
+  weekOpenDay: Mon
+  weekOpenTime: "18:00"
+  weekCloseDay: Fri
+  weekCloseTime: "17:00"
+  flattenAtWeekClose: true
+  noEntryMinutesBeforeWeekClose: 0
+  startDate: ''                 # empty = DB min
+  endDate: ''                   # empty = DB max
+
+# --- T2.1-T2.3: "3 BackTest/S4007_backtest.py" ---
+Backtest Test:
+  symbolName: ES
+  tableName: ticker1Min
+  startDate: '2025-12-12 00:00:00'   # 12-month PRD §4 acceptance window
+  endDate: '2026-12-11 16:59:00'     # latest complete trading day in DB
+  initCapital: 40000.0
+  commissionPerTrade: 14.50
+  positionSize: 1
+  # Phase A - entry grid (exit fixed to Strategy values)
+  entryModeGrid: [K1, K4, KM, KL, KML]
+  krsiTriggerGrid: [K1, K4]          # mean-reversion vs momentum breakout
+  krsiPeriodGrid: [14, 21, 28]
+  kfQGrid: [0.02, 0.05]
+  kfRGrid: [1.0]
+  krsiLowGrid: [30, 35]              # krsiHigh = 100 - krsiLow (70, 65)
+  macdGrid: [[12, 26, 9], [24, 52, 18], [36, 78, 27]]
+  lrPeriodGrid: [20, 30, 60]
+  minAtrGrid: [2.0, 2.5]
+  # Phase B - exit / risk grid over topK Phase-A candidates
+  exitModeGrid: [E0, E1, E2, E3]
+  exitRsiBufferGrid: [8.0, 12.0]
+  xBarsGrid: [8, 12, 16]
+  nBarsGrid: [30, 40, 50, 60]
+  stopAtrMultGrid: [1.5, 2.0]
+  profitAtrMultGrid: [null, 2.5, 3.0, 3.5]
+  topK: 5
+  minTrades: 100                     # candidates below this rank after qualified ones
+  # Phase C - ML gate (research only)
+  mlModels: [rf, lr]
+  mlTopK: 3
+  useGeneralFeatures: false          # true = add F6006 ESFeatureEngineer features (slow)
+  nFolds: 5
+  minTrain: 30
+  seed: 42
+  targetSharpeIncrease: 0.15         # enhanced Sharpe >= reference Sharpe * (1 + x)
+  targetMinTradesRatio: 0.5          # enhanced keeps >= x of reference trades
+  nJobs: 8                           # 0/empty = min(8, cpu); 1 = sequential
+  outputFolder: C:/Project/ProjectLife/VSCode Algo Workspace DataFile/VS_4007_20261210_ES/backTestResult
+
+# --- T2.4-T2.5: "4 Walk Forward Test/S4007_walkforward.py" ---
+WalkForward Test:
+  symbolName: ES
+  tableName: ticker1Min
+  analysisStart: '2025-12-12 00:00:00'
+  analysisEnd: '2026-12-11 16:59:00' # same 12-month PRD §4 acceptance window
+  iisDays: 60                        # IIS trading days strictly before each OOS day (~130 IIS trades/fold)
+  oosDays: 1                         # OOS trading days
+  oosStepDays: 1                     # trading days, must be >= oosDays
+  rollingWindow: true
+  endDateIsOOS: 1                    # 1 = analysisEnd is last OOS day; 0 = adds blank next-day row
+  calibDays: 60                      # calendar days of calibration before the first fold
+  gateSelectDays: 5
+  gateWrGrid: [0.0, 35.0, 40.0, 45.0, 50.0, 55.0, 60.0]
+  gateMinTaken: 3
+  minIsTrades: 5
+  winRateTarget: 60.0
+  lookbackBars: 1000                 # warm-up rows kept before each simulated window
+  warmupDays: 90                     # calendar days loaded before analysisStart so fold 1 has full 60-day IIS
+  param1:
+    name: nBars
+    grid: [30, 40, 50, 60]
+  param2:
+    name: stopAtrMult
+    grid: [1.5, 2.0]
+  commissionPerTrade: 14.50
+  outputFolder: C:/Project/ProjectLife/VSCode Algo Workspace DataFile/VS_4007_20261210_ES/walkForwardTestResult
+
+# --- T3.1: "5 OtherTest/S4007_lookAhead.py" ---
+LookAhead Test:
+  symbolName: ES
+  tableName: ticker1Min
+  startDate: '2025-12-12 00:00:00'
+  endDate: '2026-12-11 16:59:00'
+  maxTruncationTests: 200
+  truncationCompareBars: 50
+  minTestBarIndex: 1000
+  maxPrevBarTradesChecked: 25
+  outputFolder: C:/Project/ProjectLife/VSCode Algo Workspace DataFile/VS_4007_20261210_ES/lookAheadTestResult
+
+# --- T3.2: "5 OtherTest/S4007_monteCarlo.py" ---
+MonteCarlo Test:
+  symbolName: ES
+  tableName: ticker1Min
+  startDate: '2025-12-12 00:00:00'
+  endDate: '2026-12-11 16:59:00'
+  numRuns: 5000
+  randomSeed: 42
+  initCapital: 40000.0
+  commissionPerTrade: 14.50
+  outputFolder: C:/Project/ProjectLife/VSCode Algo Workspace DataFile/VS_4007_20261210_ES/monteCarloResult
+
+# --- T8.1-T8.5: "6 liveTrade/S4007_liveRF.py" (IB 1-min data stream + mandatory RF gate + Futu OpenD orders) ---
+Live Trade:
+  symbolName: ES
+  tickerType: FU
+  futureExchange: CME
+  timeFrame: 1min
+  tableName: ticker1Min
+  executionTableName: tradeExecution
+  initMonths: 3
+  lookbackBars: 3000                 # >= 1000 for Wilder RSI/ATR15, SMA(200) & Kalman parity
+  # IB connection (1-min bar backfill, keepUpToDate stream & logging-time reqMktData quotes ONLY; no IB orders)
+  tradeHost: 127.0.0.1
+  tradePort: 4002                    # 4002 = IB Gateway paper, 7497 = TWS paper, 4001/7496 = live
+  clientId: 7
+  ibTimezone: UTC                    # assigned to IB.TimezoneTWS before connecting
+  isConFuture: true
+  futureExpireDate: null             # e.g. "202703" (CME ES March 2027, ESH7); only used when isConFuture = false
+  dbFlushEveryMin: 8
+  dbFlushLookbackMin: 12
+  # Futu OpenD order execution (VS_0008_liveTrade/futu/futuAutotrade.py)
+  futuHost: 127.0.0.1
+  futuPort: 11111
+  futuContractCode: "US.ES2703"      # exact dated Futu contract (CME ES March 2027); operator updates on roll while flat
+  futuSecurityFirm: "FUTUSECURITIES"
+  futuTrdMarket: "US"
+  futuAccId: 0                       # 0 = resolve unique active US futures account for trd_env
+  futuAccIndex: 0
+  liveTrade: false                   # false = Futu SIMULATE (paper account); true = Futu REAL (live account)
+  observeOnly: false                 # true = OBSERVE dry-run (no Futu doTrade0 calls); false = route orders to Futu
+  futuPaperEntryMode: day_emulated   # SIMULATE only: strict | day_emulated (REAL always enforces native STOP+GTC)
+  # Account & order construction
+  positionSize: 1
+  initCapital: 40000.0
+  tickSize: 0.25                     # ibControllerTickSize = int(round(tickSize * 10000)) = 2500
+  pointValue: 50.0
+  symbolType: 1                      # 1 = future, 2 = stock
+  isIntraDay: true                   # reserved; per-leg validity owned by futuAutotrade
+  isMktOrder: true                   # true = market orders (must match rfModelPath bundle entryPriceMode: market)
+  orderTimeoutSec: 300               # monotonic application-managed parent deadline in futuAutotrade
+  maxNumTickSize4BuyShortSlippage: 4
+  maxNumTickSize4StpLmtOrderSlippage: 4
+  # Daily walk-forward gate, session & active RF bundle
+  gateTake: true                     # daily endDateIsOOS=0 walk-forward blank-OOS taken flag (15-min reloadable)
+  isDebug: true                      # verbose per-bar diagnostics (15-min reloadable)
+  acceptedDataGaps: []
+  weekOpenDay: Mon
+  cmeOpenTime: "18:00"               # Monday session open, ET (matches S4007 entry window)
+  weekCloseDay: Fri
+  cmeCloseTime: "17:00"              # Friday session close, ET (flatten triggers at T-5 = 16:55 ET)
+  outputFolder: C:/Project/ProjectLife/VSCode Algo Workspace DataFile/VS_4007_20261210_ES/liveTrade
+  rfModelPath: C:/Project/ProjectLife/VSCode Algo Workspace DataFile/VS_4007_20261210_ES/liveTrade/S4007_liveRF_active_model.pkl

@@ -2,6 +2,8 @@
 
 This file owns S4003 implementation targets, concrete paths/commands, verification evidence and acceptance. Shared workspace procedures are defined in `VS_0001_docs/TASKS.md` and are not repeated here.
 
+Related: the separate ES 1-minute strategy S4007 (`VS_4000_strategy/VS_4007_20261210_ES`) uses this file's structure as its template but shares no code, config or outputs with S4003; its tasks are in `VS_0001_docs/TASKS/VS_4007_task.md` and design in `VS_0001_docs/VS_4007_design.md`. No S4003 task, file or wrapper mapping changes because of S4007.
+
 ## Phase 0 — Foundation
 
 - [x] T0.1 Create `VS_4000_strategy/VS_4003_20260827_ES/config.yaml`: local strategy configuration with sections `Strategy` (T1.1), `WalkForward Test` (T2.1), `Backtest Test` (T2.2), `LookAhead Test` (T3.1), `MonteCarlo Test` (T3.2) and `Live Trade` (T4.1). Parameters follow PRD FR-7 and `VS_4003_design.md`. Never store credentials in config.yaml; credentials stay in `VS_0002_config/.env`.
